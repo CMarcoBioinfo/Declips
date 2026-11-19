@@ -3,6 +3,15 @@
 Ce journal explique les évolutions du projet en langage simple. Les commits Git
 complètent ce journal et permettent de retrouver chaque étape séparément.
 
+## 2026-11-19 — Nettoyage du code d'affichage vidéo
+
+- Suppression d'une opération sur le rectangle cible qui ne modifiait pas sa taille.
+- Le peintre est fermé à la fin de `paintEvent`, à l'endroit où il est créé.
+- Ajout de `clear_frame()` pour regrouper l'effacement de l'image et le redessin
+  du fond noir.
+- Vérifications : compilation Python, rendu play/pause, aperçu vidéo en pause et
+  effacement de la source.
+
 ## 2026-11-19 — Pictogrammes visibles et rendu stable du lecteur
 
 - L'image vidéo et les pictogrammes play/pause sont peints dans une même surface

@@ -23,6 +23,11 @@ class VideoDisplayWidget(QWidget):
         self.frame_image = frame.toImage() if frame.isValid() else None
         self.update()
 
+    def clear_frame(self):
+        """Efface l'image courante et programme le redessin du fond noir."""
+        self.frame_image = None
+        self.update()
+
     def set_indicator(self, indicator):
         """Choisit le pictogramme à peindre, ou None pour le masquer."""
         self.indicator = indicator
@@ -36,7 +41,7 @@ class VideoDisplayWidget(QWidget):
         if self.frame_image is not None and not self.frame_image.isNull():
             image_size = self.frame_image.size()
             image_size.scale(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
-            target = self.rect().adjusted(0, 0, 0, 0)
+            target = self.rect()
             target.setSize(image_size)
             target.moveCenter(self.rect().center())
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
@@ -44,6 +49,8 @@ class VideoDisplayWidget(QWidget):
 
         if self.indicator:
             self._paint_indicator(painter)
+
+        painter.end()
 
     def _paint_indicator(self, painter):
         """Dessine play/pause sans dépendre d'une police ou d'un widget superposé."""
@@ -87,7 +94,6 @@ class VideoDisplayWidget(QWidget):
                 2,
             )
         painter.drawPath(path)
-        painter.end()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -155,8 +161,7 @@ class VideoPlayer(QWidget):
 
         if video_path:
             self.hide_playback_indicator()
-            self.video_widget.frame_image = None
-            self.video_widget.update()
+            self.video_widget.clear_frame()
             self.player.setSource(QUrl.fromLocalFile(video_path))
 
             # Qt décode une image seulement après play(); on lance donc un aperçu
@@ -166,9 +171,8 @@ class VideoPlayer(QWidget):
         else:
             self.player.stop()
             self.player.setSource(QUrl())
-            self.video_widget.frame_image = None
+            self.video_widget.clear_frame()
             self.hide_playback_indicator()
-            self.video_widget.update()
 
     def toggle_playback(self):
         """Bascule entre lecture et pause selon l'état actuel du lecteur."""
