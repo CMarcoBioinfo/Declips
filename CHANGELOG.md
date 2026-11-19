@@ -1,0 +1,33 @@
+# Journal des changements de Declic
+
+Ce journal explique les évolutions du projet en langage simple. Les commits Git
+complètent ce journal et permettent de retrouver chaque étape séparément.
+
+## 2026-11-18 — Correction de l'intégration du lecteur vidéo
+
+- Le lecteur vidéo reste dans le layout vertical de la fenêtre principale.
+- Le calque qui contient l'image et son indicateur possède une taille minimale
+  de 480 × 270 pixels et peut s'agrandir avec la fenêtre. Sans cette contrainte,
+  Qt pouvait réduire le calque à presque zéro et faire disparaître le carré noir.
+- L'indicateur est rendu au-dessus de la vidéo, au centre. Il laisse passer les
+  clics pour que le clic gauche sur l'image puisse toujours lancer ou arrêter la
+  lecture.
+- Lorsqu'une vidéo est chargée, le lecteur décode temporairement l'image,
+  s'arrête à la première image valide et l'affiche avec le triangle de lecture.
+- En lecture, le symbole pause est affiché brièvement ; en pause, le triangle
+  reste visible. Effacer la source cache l'indicateur.
+
+## Historique antérieur documenté — lecteur et fenêtre
+
+Ces éléments existaient avant la création de l'historique Git de Declic. Ils
+sont listés pour expliquer le code déjà présent, sans prétendre qu'ils avaient
+été enregistrés dans des commits Git auparavant :
+
+- la fenêtre principale permet de sélectionner une vidéo et d'afficher son
+  chemin et ses métadonnées ;
+- le sélecteur de langue bascule entre anglais et français ;
+- l'analyse des métadonnées est effectuée par un worker en arrière-plan ;
+- le lecteur Qt lit la vidéo, conserve une surface noire et bascule lecture/
+  pause sur clic gauche ;
+- le premier aperçu vidéo et l'indicateur central utilisent les signaux du
+  lecteur multimédia et un minuteur Qt.

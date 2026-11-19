@@ -1,0 +1,22 @@
+# Python bytecode and local caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Local Python environments
+.venv/
+venv/
+.env
+
+# Large local media and generated renders
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.webm
+renders/
+
+# Local editor/OS files
+.vscode/
+.DS_Store
