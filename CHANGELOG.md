@@ -3,6 +3,18 @@
 Ce journal explique les évolutions du projet en langage simple. Les commits Git
 complètent ce journal et permettent de retrouver chaque étape séparément.
 
+## 2026-11-19 — Pictogrammes visibles et rendu stable du lecteur
+
+- L'image vidéo et les pictogrammes play/pause sont peints dans une même surface
+  Qt. Cela supprime l'ancien empilement de `QVideoWidget` et d'un calque manuel,
+  susceptible de provoquer des artefacts lors du déplacement de la fenêtre sous
+  Wayland.
+- Les pictogrammes sont dessinés en formes vectorielles Qt : leur affichage ne
+  dépend ni des polices installées, ni de caractères Unicode.
+- Vérifications : l'image vidéo est reçue par `QVideoSink`, le premier aperçu
+  s'arrête en pause, un clic déclenche la lecture et le lecteur suit le
+  redimensionnement de la fenêtre.
+
 ## 2026-11-18 — Correction de l'intégration du lecteur vidéo
 
 - La fenêtre principale passe explicitement `self` comme parent au lecteur
