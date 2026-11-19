@@ -55,7 +55,7 @@ class VideoPlayer(QWidget):
         # ##### FIN : SURFACE VIDÉO NOIRE ET ADAPTABLE #####
 
         # ##### DÉBUT : CALQUE SUPERPOSÉ POUR L'INDICATEUR #####
-        # Une pile place le dessin au-dessus du rendu vidéo, pas derrière lui.
+        # Le calque indépendant place l'indicateur au-dessus du rendu vidéo.
         self.overlay = VideoOverlay(self)
         self.overlay.setMinimumSize(480, 270)
         self.overlay.setSizePolicy(

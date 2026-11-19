@@ -38,7 +38,7 @@ class MainWindow(QWidget):
         self.video_info_label = QLabel()
         self.open_video_button = QPushButton()
         self.video_path_label = QLabel()
-        self.video_player = VideoPlayer()
+        self.video_player = VideoPlayer(self)
 
         layout = QVBoxLayout()
         layout.addWidget(self.welcome_label)

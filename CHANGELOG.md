@@ -5,13 +5,15 @@ complètent ce journal et permettent de retrouver chaque étape séparément.
 
 ## 2026-11-18 — Correction de l'intégration du lecteur vidéo
 
-- Le lecteur vidéo reste dans le layout vertical de la fenêtre principale.
+- La fenêtre principale passe explicitement `self` comme parent au lecteur
+  (`VideoPlayer(self)`) et l'ajoute à son layout vertical : le lecteur reste donc
+  dans la fenêtre principale.
 - Le calque qui contient l'image et son indicateur possède une taille minimale
   de 480 × 270 pixels et peut s'agrandir avec la fenêtre. Sans cette contrainte,
   Qt pouvait réduire le calque à presque zéro et faire disparaître le carré noir.
-- L'indicateur est rendu au-dessus de la vidéo, au centre. Il laisse passer les
-  clics pour que le clic gauche sur l'image puisse toujours lancer ou arrêter la
-  lecture.
+- L'indicateur est rendu au-dessus de la vidéo, au centre. Seul le pictogramme
+  laisse passer les clics ; le clic gauche sur la vidéo peut ainsi toujours
+  lancer ou arrêter la lecture.
 - Lorsqu'une vidéo est chargée, le lecteur décode temporairement l'image,
   s'arrête à la première image valide et l'affiche avec le triangle de lecture.
 - En lecture, le symbole pause est affiché brièvement ; en pause, le triangle
