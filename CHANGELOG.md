@@ -1,7 +1,102 @@
 # Journal des changements de Declic
 
+## 2026-11-23 — Sous-titres indépendants par clip
+
+- Chaque clip possède ses propres sous-titres relatifs, sa taille et sa position ; les projets v1 sont migrés en recadrant leurs sous-titres globaux sur chaque clip.
+- La transcription extrait uniquement l'audio du clip choisi avant Faster-Whisper, ce qui limite le travail à l'intervalle sélectionné.
+- Ajout d'un éditeur visuel avec aperçu grand format, lecture bornée au clip et réglages de texte, taille et position (bas par défaut).
+- L'aperçu et l'export utilisent uniquement les sous-titres du clip concerné.
+
+## 2026-11-23 — Format vertical sans couper l’image
+
+- L’export Shorts/Reels conserve désormais toute l’image en 1080 × 1920 ; un fond
+  flouté remplit les espaces au-dessus et au-dessous (ou sur les côtés), sans couper
+  le cadrage original. Les sous-titres restent incrustés au-dessus de l’image.
+- L’arrière-plan flouté est traité à basse résolution et l’encodage H.264 utilise
+  le preset rapide pour réduire le temps d’export.
+- Vérification : tests unitaires et export FFmpeg réel avec/sans sous-titres.
+
+## 2026-11-23 — Sous-titres automatiques modifiables et incrustés
+
+- Ajout de la transcription locale Faster-Whisper en arrière-plan, avec détection automatique de la langue.
+- Ajout d’un éditeur de sous-titres pour corriger textes et horaires et ajouter ou supprimer des lignes.
+- Les sous-titres sont enregistrés dans les projets JSON ; les anciens projets restent compatibles.
+- FFmpeg incruste les phrases qui intersectent chaque clip, après recalage de leurs horaires relativement au début du clip.
+- Vérifications : tests de compatibilité et de persistance, éditeur Qt, SRT recalé et export FFmpeg avec sous-titres.
+
+
+## 2026-11-23 — Export des clips vidéo
+
+- Ajout de l'export en MP4 H.264/AAC par FFmpeg, dans un fil d'arrière-plan avec
+  progression et annulation, vers `clips` à côté de la source par défaut.
+- Les noms `clip_001.mp4`, etc. sont modifiables ; l'interface permet d'exporter
+  un clip sélectionné ou toute la liste et refuse les fichiers existants.
+- Les sorties sont encodées dans des fichiers temporaires puis publiées sans
+  écrasement ; les fichiers temporaires sont supprimés après erreur ou annulation.
+- Les clips sont exportés en 1080 × 1920 vertical : l'image entière est centrée
+  devant un arrière-plan flouté, sans recadrer le sujet. Vérifications : tests de
+  validation du service, interface et export FFmpeg d'intégration.
+
+
+## 2026-11-23 — Sauvegarde et réouverture des projets
+
+- Ajout d'un format de projet JSON versionné qui conserve le chemin absolu de la
+  vidéo source ainsi que les bornes et numéros des clips.
+- Ajout des commandes pour enregistrer et rouvrir un projet ; la réouverture
+  restaure la vidéo et la liste des clips, et signale les projets invalides ou
+  dont la vidéo source est introuvable sans remplacer la session courante.
+- Vérifications : tests de sérialisation, de validation et des commandes de la
+  fenêtre principale.
+
+
 Ce journal explique les évolutions du projet en langage simple. Les commits Git
 complètent ce journal et permettent de retrouver chaque étape séparément.
+
+## 2026-11-21 — Fond de l'aperçu indépendant
+
+- L'aperçu des clips utilise désormais le même rendu opaque noir et la même
+  surface vidéo personnalisée que le lecteur principal, au lieu d'un `QVideoWidget`
+  pouvant apparaître blanc selon le système graphique.
+- Vérification : test du widget de rendu et du sink vidéo de l'aperçu.
+
+## 2026-11-21 — Métadonnées vidéo structurées
+
+- Ajout du modèle immuable `VideoInfo` pour représenter la durée et les dimensions
+  analysées ; le service et l'interface utilisent désormais ses champs nommés
+  plutôt qu'un dictionnaire.
+- Vérification : tests du modèle et du résultat du service d'analyse.
+
+## 2026-11-21 — Préparation et aperçu de plusieurs clips
+
+- Ajout d'une liste de segments avec ajout à partir des repères, suppression et
+  renumérotation ; les clips sont réinitialisés au changement de vidéo.
+- Ajout d'un aperçu dans un lecteur séparé, borné aux temps du clip et utilisant
+  la source d'origine. Son lancement met la VOD en pause sans déplacer sa position.
+- Ajout des libellés français et de tests Qt hors écran pour les clips, la liste,
+  l'aperçu et les limites de lecture.
+
+
+## 2026-11-20 — Repères de début et de fin
+
+- Ajout de boutons pour mémoriser le début et la fin d'un clip à la position
+  courante de la vidéo ; les temps choisis sont affichés sous la frise.
+- Les repères restent dans l'ordre et sont effacés au chargement d'une vidéo.
+- Les libellés suivent la langue choisie dans l'application.
+- La frise et ses repères sont regroupés dans `app/ui/video_timeline.py` ; le
+  lecteur conserve la lecture vidéo et échange avec la frise par signaux.
+
+## 2026-11-19 — Frise de navigation vidéo
+
+- Ajout sous l'image d'une frise qui affiche le temps courant et la durée totale.
+- Le curseur suit la lecture et permet de déplacer la vidéo à la position choisie.
+- Un clic sur la frise rejoint directement le temps correspondant ; le glissement
+  de la poignée reste également disponible.
+- La frise est réinitialisée au chargement d'une nouvelle vidéo et reste inactive
+  tant que sa durée n'est pas connue. Le rechargement du même fichier conserve sa
+  durée, même si Qt ne renvoie pas de nouveau signal de durée.
+- La navigation réutilise le lecteur Qt et ne charge pas la vidéo entière en mémoire.
+- Vérifications : compilation Python et tests Qt hors écran du temps, de la durée,
+  de la position et de la recherche.
 
 ## 2026-11-19 — Nettoyage du code d'affichage vidéo
 

@@ -1,14 +1,17 @@
-from PySide6.QtCore import QThread, Signal
-
 import json
 import subprocess
+
+from PySide6.QtCore import QThread, Signal
+
+from app.models.video_info import VideoInfo
+from app.utils.runtime_paths import executable_path
 
 
 def probe_video(video_path):
     """Récupère avec ffprobe la durée et les dimensions d'une vidéo."""
     result = subprocess.run(
         [
-            "ffprobe",
+            executable_path("ffprobe") or "ffprobe",
             "-v",
             "error",
             "-select_streams",
@@ -28,16 +31,17 @@ def probe_video(video_path):
     video_stream = metadata["streams"][0]
     duration = float(metadata["format"]["duration"])
 
-    return {
-        "duration_seconds": duration,
-        "width": video_stream["width"],
-        "height": video_stream["height"],
-    }
+    return VideoInfo(
+        duration_seconds=duration,
+        width=video_stream["width"],
+        height=video_stream["height"],
+    )
+
 
 class VideoProbeWorker(QThread):
     """Exécute l'analyse vidéo en arrière-plan et émet son résultat ou erreur."""
 
-    succeeded = Signal(dict)
+    succeeded = Signal(object)
     failed = Signal(str)
 
     def __init__(self, video_path, parent=None):

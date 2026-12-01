@@ -1,0 +1,70 @@
+name: Build Windows executable
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install application and packaging dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Compile French translation
+        run: pyside6-lrelease app/translations/app_fr.ts -qm app/translations/app_fr.qm
+
+      - name: Download FFmpeg tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+          $destination = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          Invoke-WebRequest 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $archive
+          Expand-Archive -Path $archive -DestinationPath $destination -Force
+          $ffmpeg = Get-ChildItem $destination -Filter ffmpeg.exe -Recurse | Select-Object -First 1
+          $ffprobe = Get-ChildItem $destination -Filter ffprobe.exe -Recurse | Select-Object -First 1
+          if (-not $ffmpeg -or -not $ffprobe) { throw 'Could not find ffmpeg.exe and ffprobe.exe in downloaded archive.' }
+          New-Item -ItemType Directory -Path bin -Force | Out-Null
+          Copy-Item $ffmpeg.FullName bin/ffmpeg.exe
+          Copy-Item $ffprobe.FullName bin/ffprobe.exe
+
+      - name: Build Declips.exe
+        run: >-
+          pyinstaller --noconfirm --clean --onefile --windowed
+          --name Declips
+          --collect-all yt_dlp
+          --add-data "app/translations/app_fr.qm;app/translations"
+          --add-binary "bin/ffmpeg.exe;bin"
+          --add-binary "bin/ffprobe.exe;bin"
+          main.py
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: Declips
+          path: dist/Declips.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach executable to GitHub release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Declips.exe
