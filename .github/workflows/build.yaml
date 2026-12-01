@@ -20,12 +20,14 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            requirements-transcription.txt
 
       - name: Install application and packaging dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pyinstaller
+          python -m pip install -r requirements-transcription.txt pyinstaller
 
       - name: Compile French translation
         run: pyside6-lrelease app/translations/app_fr.ts -qm app/translations/app_fr.qm
@@ -81,6 +83,12 @@ jobs:
           pyinstaller --noconfirm --clean --onefile --windowed
           --name Declips
           --collect-all yt_dlp
+          --collect-all faster_whisper
+          --collect-all ctranslate2
+          --collect-all onnxruntime
+          --collect-all tokenizers
+          --collect-all av
+          --collect-all huggingface_hub
           --add-data "app/translations/app_fr.qm;app/translations"
           --add-binary "bin/ffmpeg.exe;bin"
           --add-binary "bin/ffprobe.exe;bin"
