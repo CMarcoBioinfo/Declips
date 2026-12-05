@@ -88,6 +88,13 @@ class ClipPreview(QWidget):
         )
         self.set_subtitle_overlay("", getattr(clip, "subtitle_font_size", 30),
                                   getattr(clip, "subtitle_position", "bottom"))
+        self.video_widget.set_composition(clip.portrait_composition, "portrait")
+        self.video_widget.set_video_views(clip.video_views)
+        self.video_widget.dual_region = clip.dual_region and not clip.video_views
+        self.video_widget.camera_region = clip.camera_region
+        self.video_widget.gameplay_region = clip.gameplay_region
+        self.video_widget.subtitle_font_family = clip.subtitle_font_family
+        self.video_widget.set_overlay_images(clip.overlays)
         expected_source = QUrl.fromLocalFile(self.video_path)
         if self.player.source() != expected_source:
             self.pending_clip = clip
@@ -142,6 +149,11 @@ class ClipPreview(QWidget):
             current = [item for item in clip.subtitles
                        if item.start_ms <= relative < item.end_ms]
             self.video_widget.set_subtitle_overlays(current)
+            active_overlays = tuple(
+                overlay for overlay in clip.overlays
+                if (overlay.start_ms is None or overlay.start_ms <= relative < overlay.end_ms)
+            )
+            self.video_widget.set_overlay_images(active_overlays)
             if position >= clip.end_ms:
                 self.player.pause()
                 self.player.setPosition(clip.end_ms)

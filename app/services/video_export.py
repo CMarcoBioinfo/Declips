@@ -112,7 +112,8 @@ def _write_clip_subtitles(clip, subtitles, filename, relative=True):
     Path(filename).write_text("\n".join(lines), encoding="utf-8-sig")
 
 
-def _write_clip_ass(clip, subtitles, filename, relative=True, resolution=(1080, 1920), composition=None):
+def _write_clip_ass(clip, subtitles, filename, relative=True, resolution=(1080, 1920), composition=None,
+                    font_family=None):
     """Écrit les sous-titres en ASS avec une ancre identique à l'aperçu."""
     prepared = []
     for subtitle in subtitles:
@@ -142,8 +143,10 @@ def _write_clip_ass(clip, subtitles, filename, relative=True, resolution=(1080, 
         "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, "
         "Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
     ]
+    font_family = (font_family or getattr(clip, "subtitle_font_family", "DejaVu Sans"))
+    font_family = font_family.replace("\\", "").replace(",", "")
     for index, (_start, _end, subtitle) in enumerate(prepared):
-        size = round((subtitle.font_size or getattr(clip, "subtitle_font_size", 30)) * font_scale)
+        size = max(1, round((subtitle.font_size or getattr(clip, "subtitle_font_size", 30)) * font_scale))
         position = subtitle.position or getattr(clip, "subtitle_position", "bottom")
         if subtitle.position_x is not None and subtitle.position_y is not None:
             alignment_value = 7
@@ -152,14 +155,15 @@ def _write_clip_ass(clip, subtitles, filename, relative=True, resolution=(1080, 
         else:
             alignment_value = alignment.get(position, 2)
             margin_l, margin_v = 40, 40
+        item_font = (subtitle.font_family or font_family).replace("\\", "").replace(",", "")
         lines.append(
-            f"Style: Subtitle{index},DejaVu Sans,{size},&H00FFFFFF,&H000000FF,"
+            f"Style: Subtitle{index},{item_font},{size},&H00FFFFFF,&H000000FF,"
             f"&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,0,"
             f"{alignment_value},{margin_l},40,{margin_v},1"
         )
     lines.extend(("", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"))
     for index, (start, end, subtitle) in enumerate(prepared):
-        text = subtitle.text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+        text = subtitle.text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}").replace("\r\n", "\n").replace("\n", "\\N")
         text = "\\N".join(
             "\\N".join(textwrap.wrap(line, width=42, break_long_words=True))
             for line in text.splitlines()
@@ -198,9 +202,9 @@ def _build_export_command(ffmpeg, source, clip, temporary, video_format="mp4_h26
     zoom, center_x, center_y = composition.zoom, composition.center_x, composition.center_y
     if composition.mode == "crop":
         filter_graph = (
-            f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
+            f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase:flags=bicubic,"
             f"crop={width}:{height}:(iw-{width})*{center_x:.6f}:(ih-{height})*{center_y:.6f},"
-            f"scale=iw*{zoom:.6f}:ih*{zoom:.6f}:flags=fast_bilinear,"
+            f"scale=iw*{zoom:.6f}:ih*{zoom:.6f}:flags=bicubic,"
             f"crop={width}:{height}:(iw-{width})*{center_x:.6f}:(ih-{height})*{center_y:.6f},setsar=1[content];"
             f"color=c=black:s={width}x{output_height}[background];"
             "[background][content]overlay=(W-w)/2:(H-h)/2,setsar=1[base];"
@@ -210,10 +214,10 @@ def _build_export_command(ffmpeg, source, clip, temporary, video_format="mp4_h26
         bg_width, bg_height = width // 4, (height // 4) // 2 * 2
         filter_graph = (
             "[0:v]split=2[bg][fg];"
-            f"[bg]scale={bg_width}:{bg_height}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
-            f"crop={bg_width}:{bg_height},boxblur=12:6,scale={width}:{height}:flags=fast_bilinear[blurred];"
+            f"[bg]scale={bg_width}:{bg_height}:force_original_aspect_ratio=increase:flags=bicubic,"
+            f"crop={bg_width}:{bg_height},boxblur=12:6,scale={width}:{height}:flags=bicubic[blurred];"
             f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"scale=iw*{zoom:.6f}:ih*{zoom:.6f}:flags=fast_bilinear,setsar=1[foreground];"
+            f"scale=iw*{zoom:.6f}:ih*{zoom:.6f}:flags=bicubic,setsar=1[foreground];"
             f"[blurred][foreground]overlay=(W-w)*{center_x:.6f}:(H-h)*{center_y:.6f},setsar=1[content];"
             f"color=c=black:s={width}x{output_height}[background];"
             "[background][content]overlay=(W-w)/2:(H-h)/2,setsar=1[base];"
@@ -222,15 +226,79 @@ def _build_export_command(ffmpeg, source, clip, temporary, video_format="mp4_h26
     else:
         filter_graph = (
             f"[0:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"scale=iw*{zoom:.6f}:ih*{zoom:.6f}:flags=fast_bilinear,setsar=1[foreground];"
+            f"scale=iw*{zoom:.6f}:ih*{zoom:.6f}:flags=bicubic,setsar=1[foreground];"
             f"color=c=black:s={width}x{height}[content_bg];"
             f"[content_bg][foreground]overlay=(W-w)*{center_x:.6f}:(H-h)*{center_y:.6f},setsar=1[content];"
             f"color=c=black:s={width}x{output_height}[background];"
             "[background][content]overlay=(W-w)/2:(H-h)/2,setsar=1[base];"
             "[base]setpts=PTS-STARTPTS[vout]"
         )
+    if getattr(clip, "dual_region", False) and not getattr(clip, "video_views", ()):
+        camera = clip.camera_region
+        gameplay = clip.gameplay_region
+        cx, cy, cw, ch = camera
+        gx, gy, gw, gh = gameplay
+        filter_graph = (
+            f"[0:v]split=2[camera_src][game_src];"
+            f"[camera_src]crop=iw*{cw:.6f}:ih*{ch:.6f}:iw*{cx:.6f}:ih*{cy:.6f},"
+            f"scale={width}:{height // 2}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height // 2}:(ow-iw)/2:(oh-ih)/2[camera];"
+            f"[game_src]crop=iw*{gw:.6f}:ih*{gh:.6f}:iw*{gx:.6f}:ih*{gy:.6f},"
+            f"scale={width}:{height // 2}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height // 2}:(ow-iw)/2:(oh-ih)/2[game];"
+            f"[camera][game]vstack=inputs=2,pad={width}:{output_height}:0:0,setsar=1[vout]"
+        )
+    if getattr(clip, "dual_region", False) and not getattr(clip, "video_views", ()):
+        width, height = width, output_height
+    views = tuple(getattr(clip, "video_views", ()))
+    if views:
+        branches = []
+        labels = []
+        branches.append("[0:v]split=" + str(len(views)) + "" + "".join(f"[source_{i}]" for i in range(len(views))))
+        for index, view in enumerate(views):
+            label = f"view_{index}"
+            labels.append(label)
+            target_width = max(2, round(width * view.width) // 2 * 2)
+            target_height = max(2, round(output_height * view.height) // 2 * 2)
+            branches.append(
+                f"[source_{index}]crop=iw*{view.source_width:.6f}:ih*{view.source_height:.6f}:"
+                f"iw*{view.source_x:.6f}:ih*{view.source_y:.6f},"
+                f"scale={target_width}:{target_height}:force_original_aspect_ratio=decrease,"
+                f"pad={target_width}:{target_height}:(ow-iw)/2:(oh-ih)/2,setsar=1[{label}]"
+            )
+        layers = [f"color=c=black:s={width}x{output_height}[views_bg]"]
+        current = "views_bg"
+        for index, (view, label) in enumerate(zip(views, labels)):
+            output = "vout" if index == len(views) - 1 else f"views_layer_{index}"
+            layers.append(
+                f"[{current}][{label}]overlay=x=W*{view.x:.6f}:y=H*{view.y:.6f}:shortest=1[{output}]"
+            )
+            current = output
+        filter_graph = ";".join((*branches, *layers))
+        width, height = width, output_height
+    overlays = tuple(getattr(clip, "overlays", ()))
+    overlay_inputs = []
+    if overlays:
+        filter_graph = filter_graph.replace("[vout]", "[video_base]")
+        for index, overlay in enumerate(overlays):
+            overlay_inputs.extend(("-stream_loop", "-1", "-i", overlay.path))
+            source_label = "video_base" if index == 0 else f"video_{index - 1}"
+            output_label = "vout" if index == len(overlays) - 1 else f"video_{index}"
+            if overlay.start_ms is None:
+                start_seconds = end_seconds = None
+                enable = ""
+            else:
+                start_seconds = overlay.start_ms / 1000
+                end_seconds = overlay.end_ms / 1000
+                enable = f":enable='between(t,{start_seconds:.3f},{end_seconds:.3f})'"
+            filter_graph += (
+                f";[{index + 1}:v]setpts=PTS-STARTPTS,scale=w={width}*{overlay.width:.6f}:h=-1[overlay_{index}];"
+                f"[{source_label}][overlay_{index}]overlay="
+                f"x=W*{overlay.x:.6f}-w/2:y=H*{overlay.y:.6f}-h/2:shortest=1{enable}[{output_label}]"
+            )
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
         "-ss", f"{clip.start_ms / 1000:.3f}", "-i", str(source),
+        *overlay_inputs,
         "-t", f"{(clip.end_ms - clip.start_ms) / 1000:.3f}", "-map", "0:a?",
         "-filter_complex", filter_graph, "-map", "[vout]",
         "-c:v", format_options["video_codec"], "-crf", profile["crf"][video_format],
@@ -290,14 +358,15 @@ def export_clip(source, clip, destination, progress_callback=None, cancel_event=
         subtitle_resolution = (profile["width"], profile["height"])
         if orientation == "landscape":
             subtitle_resolution = subtitle_resolution[::-1]
+        if getattr(clip, "dual_region", False) and not getattr(clip, "video_views", ()):
+            subtitle_resolution = (subtitle_resolution[0], subtitle_resolution[1])
         _write_clip_ass(clip, subtitles, subtitle_file, relative=subtitle_is_relative,
-                        resolution=subtitle_resolution, composition=composition)
+                        resolution=subtitle_resolution, composition=composition,
+                        font_family=getattr(clip, "subtitle_font_family", "DejaVu Sans"))
         if subtitle_file.read_text(encoding="utf-8").strip():
             escaped = str(subtitle_file).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace(",", "\\,")
             filter_index = command.index("-filter_complex") + 1
-            filter_graph = command[filter_index].replace(
-                ";[base]setpts=PTS-STARTPTS[vout]", ";[base]setpts=PTS-STARTPTS[caption_input]"
-            )
+            filter_graph = command[filter_index].replace("[vout]", "[caption_input]")
             filter_graph += f";[caption_input]subtitles=filename='{escaped}'[vout]"
             command[filter_index] = filter_graph
     process = None

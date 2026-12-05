@@ -10,15 +10,16 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings, QTranslator, Qt
-from PySide6.QtGui import QImage, QPainter
+from PySide6.QtCore import QEvent, QPointF, QRect, QSettings, QTranslator, Qt
+from PySide6.QtGui import QImage, QMouseEvent, QPainter
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLineEdit
+from PySide6.QtWidgets import QApplication, QHeaderView, QLineEdit, QPlainTextEdit
 
 from app.models.clip import Clip
 from app.models.project import Project
 from app.models.subtitle import Subtitle
 from app.models.video_composition import VideoComposition
+from app.models.video_view import VideoView
 from app.services.video_export import (_build_export_command, _write_clip_ass, _write_clip_subtitles,
                                        export_clip, unique_output_name, validate_output_names)
 from app.ui.export_dialog import ExportDialog
@@ -53,6 +54,7 @@ class VideoExportServiceTests(unittest.TestCase):
                 self.assertEqual(command[command.index("-crf") + 1], crf)
                 filter_graph = command[command.index("-filter_complex") + 1]
                 self.assertIn(f"scale={resolution}:force_original_aspect_ratio=decrease", filter_graph)
+                self.assertIn("flags=bicubic", filter_graph)
                 self.assertEqual(command[-1], "output")
 
     def test_export_command_supports_portrait_and_landscape(self):
@@ -111,6 +113,46 @@ class VideoExportServiceTests(unittest.TestCase):
 
         self.assertIn("color=c=black", portrait[portrait.index("-filter_complex") + 1])
         self.assertIn("crop=1920:1080", landscape[landscape.index("-filter_complex") + 1])
+
+    def test_multi_view_export_graph_uses_each_source_crop_and_output_rectangle(self):
+        views = (VideoView(0.1, 0.2, 0.5, 0.4, 0.0, 0.0, 0.5, 1.0),
+                 VideoView(0.0, 0.0, 1.0, 1.0, 0.5, 0.0, 0.5, 1.0))
+        command = _build_export_command("ffmpeg", "source.mp4", Clip(0, 1000, 1, video_views=views), "out")
+        graph = command[command.index("-filter_complex") + 1]
+        self.assertIn("split=2[source_0][source_1]", graph)
+        self.assertIn("[source_0]crop=iw*0.500000:ih*0.400000:iw*0.100000:ih*0.200000", graph)
+        self.assertIn("overlay=x=W*0.500000:y=H*0.000000", graph)
+        self.assertIn("color=c=black:s=1080x1920", graph)
+
+    def test_dual_region_and_overlay_add_export_filter_inputs(self):
+        from app.models.video_overlay import VideoOverlay
+
+        clip = Clip(0, 1000, 1, overlays=(VideoOverlay("badge.gif", 0.75, 0.2, 0.2, 200, 800),),
+                    dual_region=True, camera_region=(0, 0, 1, 0.4),
+                    gameplay_region=(0, 0.4, 1, 0.6))
+        command = _build_export_command("ffmpeg", "source.mp4", clip, "out")
+        graph = command[command.index("-filter_complex") + 1]
+        self.assertIn("split=2[camera_src][game_src]", graph)
+        self.assertIn("vstack=inputs=2", graph)
+        self.assertIn("[1:v]setpts=PTS-STARTPTS", graph)
+        self.assertIn("overlay=x=W*0.750000-w/2", graph)
+        self.assertIn("enable='between(t,0.200,0.800)'", graph)
+        self.assertEqual(command.count("-stream_loop"), 1)
+
+    def test_ass_export_uses_selected_font_and_multiline_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            filename = Path(directory) / "captions.ass"
+            clip = Clip(0, 3000, 1, subtitle_font_family="Arial")
+            _write_clip_ass(clip, (Subtitle(0, 1000, "First\nSecond", 20),), filename)
+            text = filename.read_text()
+            self.assertIn("Style: Subtitle0,Arial,20", text)
+            self.assertIn("First\\NSecond", text)
+
+    def test_multi_view_model_rejects_out_of_bounds_and_more_than_five_views(self):
+        with self.assertRaises(ValueError):
+            VideoView(0.8, 0, 0.4, 1)
+        with self.assertRaises(ValueError):
+            Clip(0, 1000, 1, video_views=(VideoView(),) * 6)
 
     def test_video_composition_rejects_invalid_values(self):
         for values in (("unknown", 1, 0.5, 0.5), ("blur", 0.9, 0.5, 0.5),
@@ -206,6 +248,16 @@ class VideoExportServiceTests(unittest.TestCase):
             content = output.read_text(encoding="utf-8")
             self.assertIn("\\pos(320,540)", content)
             self.assertIn("Style: Subtitle0,DejaVu Sans,36", content)
+
+    def test_ass_export_uses_a_different_font_per_subtitle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "fonts.ass"
+            subtitles = (Subtitle(0, 1000, "One", 30, font_family="Arial"),
+                         Subtitle(1000, 2000, "Two", 30, font_family="DejaVu Serif"))
+            _write_clip_ass(Clip(0, 2500, 1, subtitles), subtitles, output)
+            content = output.read_text()
+            self.assertIn("Style: Subtitle0,Arial,30", content)
+            self.assertIn("Style: Subtitle1,DejaVu Serif,30", content)
 
     def test_ass_export_preserves_each_subtitle_style(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -339,6 +391,117 @@ class VideoExportServiceTests(unittest.TestCase):
             self.assertNotEqual(frame_hash(output), frame_hash(subtitled_output))
 
 
+class VideoViewInteractionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    @staticmethod
+    def _mouse_event(widget, event_type, position, button, buttons):
+        point = QPointF(position)
+        event = QMouseEvent(event_type, point, point, point, button, buttons,
+                            Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(widget, event)
+
+    def _drag(self, widget, start, end):
+        self._mouse_event(widget, QEvent.Type.MouseButtonPress, start,
+                          Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+        self._mouse_event(widget, QEvent.Type.MouseMove, end,
+                          Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+        self._mouse_event(widget, QEvent.Type.MouseButtonRelease, end,
+                          Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
+
+    def test_selecting_and_dragging_view_updates_destination_geometry(self):
+        from app.ui.video_player import VideoDisplayWidget
+
+        widget = VideoDisplayWidget(minimum_size=(0, 0))
+        widget.resize(900, 800)
+        widget.set_video_views((VideoView(x=0.1, y=0.1, width=0.4, height=0.4),))
+        widget.set_composition_interaction(True)
+        widget.show()
+        self.app.processEvents()
+        changed = []
+        widget.videoViewChanged.connect(lambda *values: changed.append(values))
+
+        rect = widget._video_view_rect(widget.video_views[0])
+        start = rect.center()
+        self._drag(widget, start, start + QPointF(90, 160).toPoint())
+
+        self.assertEqual(widget.selected_video_view, 0)
+        self.assertEqual(changed[-1][0], 0)
+        self.assertAlmostEqual(changed[-1][1], 0.3)
+        self.assertAlmostEqual(changed[-1][2], 0.3)
+        self.assertAlmostEqual(changed[-1][3], 0.4)
+        self.assertAlmostEqual(changed[-1][4], 0.4)
+        widget.close()
+
+    def test_dragging_source_selection_emits_normalized_source_rectangle(self):
+        from PySide6.QtGui import QImage
+        from app.ui.video_player import VideoDisplayWidget
+
+        widget = VideoDisplayWidget(minimum_size=(0, 0))
+        widget.resize(800, 600)
+        image = QImage(1600, 900, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.white)
+        widget.frame_image = image
+        widget.set_video_views((VideoView(),))
+        widget.set_source_region_selection(True, 0, (VideoView(),))
+        widget.show()
+        self.app.processEvents()
+        changed = []
+        widget.videoSourceRegionChanged.connect(lambda *values: changed.append(values))
+
+        source = widget._source_image_rect()
+        start = QPointF(source.left() + source.width() * 0.2,
+                        source.top() + source.height() * 0.25).toPoint()
+        end = QPointF(source.left() + source.width() * 0.7,
+                      source.top() + source.height() * 0.75).toPoint()
+        self._drag(widget, start, end)
+
+        self.assertEqual(changed[-1][0], 0)
+        self.assertAlmostEqual(changed[-1][1], 0.2, delta=0.01)
+        self.assertAlmostEqual(changed[-1][2], 0.25, delta=0.01)
+        self.assertAlmostEqual(changed[-1][3], 0.5, delta=0.01)
+        self.assertAlmostEqual(changed[-1][4], 0.5, delta=0.01)
+        widget.close()
+
+    def test_resize_handle_clamps_geometry_to_canvas_and_minimum_size(self):
+        from app.ui.video_player import VideoDisplayWidget
+
+        widget = VideoDisplayWidget(minimum_size=(0, 0))
+        widget.resize(900, 800)
+        widget.set_video_views((VideoView(x=0.2, y=0.3, width=0.4, height=0.3),))
+        widget.set_composition_interaction(True)
+        widget.show()
+        self.app.processEvents()
+        changed = []
+
+        def update_view(*values):
+            changed.append(values)
+            current = widget.video_views[values[0]]
+            widget.set_video_views((VideoView(
+                current.source_x, current.source_y, current.source_width, current.source_height,
+                *values[1:],
+            ),))
+
+        widget.videoViewChanged.connect(update_view)
+        handle = widget._video_view_handle_rect(widget.video_views[0])
+        self._drag(widget, handle.center(), handle.center() + QPointF(10_000, 10_000).toPoint())
+        self.assertAlmostEqual(changed[-1][1], 0.2)
+        self.assertAlmostEqual(changed[-1][2], 0.3)
+        self.assertAlmostEqual(changed[-1][3], 0.8)
+        self.assertAlmostEqual(changed[-1][4], 0.7)
+
+        self.app.processEvents()
+        handle = widget._video_view_handle_rect(widget.video_views[0])
+        self._drag(widget, handle.center(), handle.center() - QPointF(10_000, 10_000).toPoint())
+        self.assertAlmostEqual(changed[-1][3], 0.05)
+        self.assertAlmostEqual(changed[-1][4], 0.05)
+        self.assertLessEqual(changed[-1][1] + changed[-1][3], 1)
+        self.assertLessEqual(changed[-1][2] + changed[-1][4], 1)
+        widget.close()
+
+
 class SubtitleDialogTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -399,7 +562,14 @@ class SubtitleDialogTests(unittest.TestCase):
         self.app.installTranslator(translator)
         try:
             dialog = SubtitleDialog(clip=Clip(0, 2000, 1))
+            self.assertEqual(dialog.tabs.count(), 2)
             self.assertEqual(dialog.tabs.tabText(1), "Général")
+            self.assertIn("Vues vidéo", dialog.composition_enabled_check.title())
+            self.assertEqual(dialog.view_layout_combo.itemText(0), "Empiler verticalement")
+            self.assertEqual(dialog.view_layout_combo.itemText(1), "Placer côte à côte")
+            self.assertEqual(dialog.view_layout_combo.itemText(2), "Zone principale avec incrustation")
+            self.assertEqual(dialog.view_layout_combo.count(), 3)
+            self.assertEqual(dialog.add_view_button.text(), "+ Ajouter une zone")
             self.assertEqual(dialog.composition_preset_combo.itemText(0), "Choisir une configuration…")
             self.assertEqual(dialog.save_composition_preset_button.text(), "Enregistrer la configuration")
             self.assertEqual(dialog.save_position_preset_button.text(), "Enregistrer la position du texte")
@@ -430,7 +600,7 @@ class SubtitleDialogTests(unittest.TestCase):
         self.assertEqual(dialog.position_preset_combo.findText("My text spot"), -1)
         dialog.close()
 
-    def test_enter_commits_subtitle_text_and_size_without_accepting_dialog(self):
+    def test_multiline_subtitle_editor_newline_escape_and_size_enter(self):
         from app.ui.subtitle_dialog import SubtitleDialog
 
         subtitle = Subtitle(0, 1000, "Original")
@@ -440,16 +610,19 @@ class SubtitleDialogTests(unittest.TestCase):
         dialog.table.setCurrentCell(0, 2)
         dialog.table.editItem(dialog.table.item(0, 2))
         self.app.processEvents()
-        editor = dialog.table.findChild(QLineEdit)
+        editor = dialog.table.findChild(QPlainTextEdit)
         self.assertIsNotNone(editor)
         QTest.keyClick(editor, Qt.Key.Key_End)
         QTest.keyClicks(editor, " edited")
         QTest.keyClick(editor, Qt.Key.Key_Return)
+        QTest.keyClicks(editor, "second line")
+        self.assertEqual(editor.toPlainText(), "Original edited\nsecond line")
+        QTest.keyClick(editor, Qt.Key.Key_Escape)
         self.app.processEvents()
 
         self.assertTrue(dialog.isVisible())
         self.assertEqual(dialog.result(), 0)
-        self.assertEqual(dialog.table.item(0, 2).text(), "Original edited")
+        self.assertEqual(dialog.table.item(0, 2).text(), "Original")
         dialog.close()
 
         dialog = SubtitleDialog((subtitle,), clip=Clip(0, 2000, 1, (subtitle,)))
@@ -468,19 +641,168 @@ class SubtitleDialogTests(unittest.TestCase):
         self.assertEqual(size.value(), 42)
         dialog.close()
 
+    def test_apply_font_to_all_updates_each_subtitle_row(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        first, second = Subtitle(0, 1000, "One"), Subtitle(1000, 2000, "Two")
+        dialog = SubtitleDialog((first, second), clip=Clip(0, 2500, 1, (first, second)))
+        family = dialog.font_combo.currentText()
+        dialog.table.cellWidget(0, 4).setCurrentIndex(0)
+        dialog.apply_font_to_all()
+        self.assertEqual([dialog.table.cellWidget(row, 4).currentText() for row in range(2)],
+                         [family, family])
+        dialog._accept_if_valid()
+        self.assertEqual([item.font_family for item in dialog.subtitles], [family, family])
+        dialog.close()
+
+    def test_image_overlay_shares_subtitle_table_and_persists_its_time_range(self):
+        from app.models.video_overlay import VideoOverlay
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        overlay = VideoOverlay("badge.png", 0.7, 0.2, 0.15, 500, 1500)
+        clip = Clip(0, 3000, 1, (Subtitle(0, 1000, "Caption"),), overlays=(overlay,))
+        dialog = SubtitleDialog(clip.subtitles, clip=clip)
+
+        self.assertEqual(dialog.table.rowCount(), 2)
+        self.assertEqual(dialog.table.item(1, 0).text(), "00:00:00.500")
+        self.assertEqual(dialog.table.item(1, 1).text(), "00:00:01.500")
+        self.assertEqual(dialog.table.item(1, 2).text(), "🖼 badge.png")
+        self.assertEqual(dialog._overlay_rows[1], overlay)
+        dialog.table.item(1, 0).setText("00:00:00.750")
+        dialog.table.item(1, 1).setText("00:00:02.000")
+        dialog._accept_if_valid()
+        self.assertEqual(dialog.clip.overlays[0].start_ms, 750)
+        self.assertEqual(dialog.clip.overlays[0].end_ms, 2000)
+        self.assertEqual(len(dialog.subtitles), 1)
+        self.assertEqual(dialog.subtitles[0].text, "Caption")
+        dialog.close()
+
+    def test_preview_drag_selects_and_moves_timed_overlay(self):
+        from app.models.video_overlay import VideoOverlay
+        from app.ui.video_player import VideoDisplayWidget
+
+        widget = VideoDisplayWidget(minimum_size=(1, 1))
+        widget.resize(320, 240)
+        widget.composition_orientation = "landscape"
+        active = VideoOverlay("active.png", 0.2, 0.25, 0.2, 100, 500)
+        inactive = VideoOverlay("inactive.png", 0.6, 0.5, 0.2, 500, 900)
+        widget._preview_relative_ms = 250
+        widget._selected_overlay = inactive
+        widget._overlay_draw_items = [
+            (active, object(), False), (inactive, object(), False),
+        ]
+        self.assertEqual(
+            [item[0] for item in widget._overlay_draw_items_for_current_time()],
+            [active, inactive],
+        )
+        widget._selected_overlay = None
+        self.assertEqual(
+            [item[0] for item in widget._overlay_draw_items_for_current_time()],
+            [active],
+        )
+
+        widget.overlay_drag_enabled = True
+        widget._overlay_hit_rects = {0: QRect(64, 48, 64, 36)}
+        selected = []
+        moved = []
+        widget.overlaySelected.connect(selected.append)
+        widget.overlayPositionChanged.connect(lambda index, x, y: moved.append((index, x, y)))
+        press = QMouseEvent(
+            QEvent.Type.MouseButtonPress, QPointF(80, 60), QPointF(80, 60),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        )
+        widget.mousePressEvent(press)
+        move = QMouseEvent(
+            QEvent.Type.MouseMove, QPointF(180, 140), QPointF(180, 140),
+            Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        )
+        widget.mouseMoveEvent(move)
+        self.assertEqual(selected, [0])
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(moved[0][0], 0)
+        self.assertAlmostEqual(moved[0][1], (180 - 16) / 320)
+        self.assertAlmostEqual(moved[0][2], (140 - 12 - 30) / 180)
+        widget._overlay_drag_index = None
+        widget._overlay_drag_pointer_offset = None
+        widget.close()
+
+    def test_editor_subtitle_style_and_general_drag_policy(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        dialog = SubtitleDialog((Subtitle(0, 1000, "Caption", 8),),
+                                clip=Clip(0, 2000, 1, (Subtitle(0, 1000, "Caption", 8),)))
+        self.assertEqual(dialog.table.cellWidget(0, 3).minimum(), 1)
+        self.assertTrue(dialog.general_video_widget.subtitle_drag_enabled)
+        self.assertTrue(dialog.video_widget.subtitle_drag_enabled)
+        self.assertGreater(dialog.font_combo.count(), 0)
+        dialog._accept_if_valid()
+        self.assertEqual(dialog.clip.subtitle_font_family, dialog.font_combo.currentText())
+        dialog.close()
+
+    def test_subtitle_editor_allocates_enough_space_to_the_subtitle_table(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        subtitle = Subtitle(0, 1000, "Caption")
+        dialog = SubtitleDialog((subtitle,), clip=Clip(0, 2000, 1, (subtitle,)))
+        dialog.show()
+        QApplication.processEvents()
+
+        self.assertEqual(dialog.table.minimumHeight(), 0)
+        self.assertEqual(dialog.table.horizontalHeader().stretchLastSection(), True)
+        self.assertEqual(
+            dialog.table.verticalHeader().sectionResizeMode(0),
+            QHeaderView.ResizeMode.Interactive,
+        )
+        preview_height, table_height = dialog.editor_splitter.sizes()
+        self.assertGreater(preview_height, table_height)
+        dialog.close()
+
+    def test_multiline_subtitle_edit_is_preserved_when_saving(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        subtitle = Subtitle(0, 1000, "Caption")
+        dialog = SubtitleDialog((subtitle,), clip=Clip(0, 2000, 1, (subtitle,)))
+        dialog.table.setCurrentCell(0, 2)
+        dialog.table.editItem(dialog.table.item(0, 2))
+        editor = dialog.table.findChild(QPlainTextEdit)
+        self.assertIsNotNone(editor)
+        editor.setPlainText("First line\nSecond line\nThird line")
+        dialog.table.setCurrentCell(0, 0)
+        QApplication.processEvents()
+
+        expected = "First line\nSecond line\nThird line"
+        self.assertEqual(dialog.table.item(0, 2).text(), expected)
+        self.assertLessEqual(dialog.table.rowHeight(0), 52)
+        dialog._accept_if_valid()
+        self.assertEqual(dialog.subtitles[0].text, expected)
+        self.assertEqual(dialog.clip.subtitles[0].text, expected)
+        dialog.close()
+
     def test_subtitle_editor_has_subtitle_and_general_tabs_without_losing_edits(self):
         from app.ui.subtitle_dialog import SubtitleDialog
 
         subtitle = Subtitle(1000, 2500, "First")
         dialog = SubtitleDialog((subtitle,), clip=Clip(0, 4000, 1, (subtitle,)))
         self.assertEqual(dialog.tabs.count(), 2)
-        self.assertEqual([dialog.tabs.tabText(index) for index in range(2)], ["Subtitles", "General"])
+        self.assertEqual(
+            [dialog.tabs.tabText(index) for index in range(2)],
+            ["Subtitles", "General"],
+        )
         self.assertEqual(dialog.table.parentWidget(), dialog.editor_splitter)
-        self.assertEqual(dialog.subtitle_x_slider.parentWidget(), dialog.subtitles_page)
+        self.assertEqual(dialog.subtitle_x_slider.parentWidget(), dialog.subtitle_style_content)
         self.assertEqual(dialog.video_widget.parentWidget(), dialog.editor_splitter)
-        self.assertIs(dialog.general_video_widget.parentWidget(), dialog.general_page)
+        self.assertIs(dialog.general_video_widget.parentWidget(), dialog.composition_preview_panel)
+        self.assertIs(dialog.general_timeline.parentWidget(), dialog.general_content)
         self.assertEqual(dialog.windowTitle(), "Subtitle editor")
         self.assertEqual(dialog.position_preset_combo.count(), 9)
+        self.assertEqual(dialog.table.horizontalHeader().stretchLastSection(), True)
+        self.assertEqual(dialog.table.horizontalHeader().sectionResizeMode(2).name, "Interactive")
+        self.assertEqual(dialog.table.horizontalHeader().sectionResizeMode(4).name, "Interactive")
+        self.assertGreater(dialog.table.columnWidth(4), dialog.table.columnWidth(3))
+        self.assertEqual(dialog.overlay_add_button.parentWidget(), dialog.overlay_content)
+        self.assertIs(dialog.overlay_controls.parent(), dialog.overlay_content)
+        self.assertIs(dialog.overlay_x_slider.parentWidget(), dialog.overlay_content)
+        self.assertFalse(hasattr(dialog, "overlay_group"))
 
         dialog.table.setCurrentCell(0, 2)
         dialog.table.item(0, 2).setText("Edited")
@@ -492,6 +814,122 @@ class SubtitleDialogTests(unittest.TestCase):
         self.assertEqual(dialog.subtitle_x_slider.value(), 27)
         self.assertEqual(dialog.video_widget.subtitle_overlays[0][0], "Edited")
         self.assertEqual(dialog.general_video_widget.subtitle_overlays[0][0], "Edited")
+        self.assertNotIn("Split view", [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())])
+        dialog._update_preview_timelines(2000)
+        self.assertEqual(dialog.subtitle_timeline.position, 2000)
+        self.assertEqual(dialog.general_timeline.position, 2000)
+        dialog.general_timeline.jump_seconds_combo.setCurrentIndex(1)
+        self.assertEqual(dialog.subtitle_timeline.jump_seconds_combo.currentIndex(), 1)
+        dialog.close()
+
+    def test_general_view_controls_update_the_interactive_composition_preview(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        dialog = SubtitleDialog(clip=Clip(0, 4000, 1))
+        self.assertEqual(dialog.tabs.count(), 2)
+        self.assertEqual(dialog.preview_splitter.count(), 2)
+        self.assertIs(dialog.subtitle_timeline.parentWidget(), dialog.subtitles_page)
+        self.assertIs(dialog.overlay_controls.parent(), dialog.overlay_content)
+        self.assertEqual(dialog.view_layout_combo.itemData(0), "vertical")
+        self.assertEqual(dialog.view_layout_combo.itemData(1), "horizontal")
+        self.assertIs(dialog.video_views_group.parentWidget(), dialog.general_content)
+        self.assertEqual(dialog.overlay_add_button.parentWidget(), dialog.overlay_content)
+        self.assertIs(dialog.overlay_controls.parent(), dialog.overlay_content)
+        self.assertFalse(dialog.video_views_group.isHidden())
+
+        dialog.add_view()
+        dialog.add_view()
+        dialog.view_layout_combo.setCurrentIndex(dialog.view_layout_combo.findData("horizontal"))
+        dialog.arrange_views()
+        self.assertEqual(len(dialog.clip.video_views), 2)
+        self.assertEqual(
+            [(view.x, view.y, view.width, view.height) for view in dialog.clip.video_views],
+            [(0.0, 0.0, 0.5, 1.0), (0.5, 0.0, 0.5, 1.0)],
+        )
+
+        dialog.view_controls[0].setValue(20)
+        self.assertEqual(dialog.clip.video_views[1].source_x, 0.2)
+        dialog.views_combo.setCurrentIndex(0)
+        dialog.copy_view()
+        dialog.views_combo.setCurrentIndex(1)
+        dialog.view_controls[0].setValue(45)
+        dialog.view_controls[4].setValue(50)
+        dialog.paste_view()
+        self.assertEqual(dialog.clip.video_views[1].source_x, 0.0)
+        self.assertEqual(dialog.clip.video_views[1].x, 0.5)
+        self.assertEqual(dialog.clip.video_views[1].source_width, 1.0)
+        self.assertEqual(dialog.general_video_widget.video_views, dialog.clip.video_views)
+        dialog.close()
+
+    def test_source_rectangle_edit_and_rename_preserve_zone_placement(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        dialog = SubtitleDialog(clip=Clip(0, 4000, 1))
+        dialog.add_view()
+        dialog._video_view_dragged(0, 0.2, 0.3, 0.4, 0.5)
+
+        dialog._source_region_selected(0, 0.1, 0.15, 0.6, 0.7)
+        view = dialog.clip.video_views[0]
+        self.assertEqual((view.source_x, view.source_y, view.source_width, view.source_height),
+                         (0.1, 0.15, 0.6, 0.7))
+        self.assertEqual((view.x, view.y, view.width, view.height), (0.2, 0.3, 0.4, 0.5))
+        self.assertEqual(view.name, "Zone 1")
+
+        with patch("app.ui.subtitle_dialog.QInputDialog.getText",
+                   return_value=("Detail", True)):
+            dialog.rename_view()
+        self.assertEqual(dialog.clip.video_views[0].name, "Detail")
+        self.assertEqual(dialog.views_combo.currentText(), "Detail")
+        dialog.close()
+
+    def test_generic_zones_can_be_added_and_arranged_with_an_inset(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        dialog = SubtitleDialog(clip=Clip(0, 4000, 1))
+        self.assertFalse(dialog.video_views_group.isHidden())
+        self.assertFalse(dialog.general_video_widget.composition_interaction_enabled)
+
+        dialog.add_view()
+        self.assertEqual(dialog.clip.video_views[0].name, "Zone 1")
+        dialog.add_view()
+        dialog.view_layout_combo.setCurrentIndex(dialog.view_layout_combo.findData("inset"))
+        dialog.arrange_views()
+
+        self.assertEqual(len(dialog.clip.video_views), 2)
+        self.assertEqual((dialog.clip.video_views[0].x, dialog.clip.video_views[0].width), (0.0, 1.0))
+        self.assertEqual((dialog.clip.video_views[1].x, dialog.clip.video_views[1].width), (0.68, 0.27))
+        self.assertTrue(dialog.general_video_widget.composition_interaction_enabled)
+        dialog.close()
+
+    def test_new_zones_start_in_source_draw_mode_and_use_a_readable_inset(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        dialog = SubtitleDialog(clip=Clip(0, 4000, 1))
+        dialog.add_view()
+        self.assertTrue(dialog.select_source_region_button.isChecked())
+        self.assertEqual(dialog.source_video_widget.source_region_selection_index, 0)
+
+        dialog.add_view()
+        first, second = dialog.clip.video_views
+        self.assertEqual((first.x, first.y, first.width, first.height), (0.0, 0.0, 1.0, 1.0))
+        self.assertEqual((second.x, second.y, second.width, second.height), (0.68, 0.05, 0.27, 0.27))
+        self.assertEqual(dialog.view_layout_combo.currentData(), "inset")
+        self.assertEqual(dialog.preview_splitter.count(), 2)
+        dialog.close()
+
+    def test_zone_quality_hint_reports_when_a_crop_needs_upscaling(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        dialog = SubtitleDialog(clip=Clip(0, 4000, 1))
+        dialog.add_view()
+        source = QImage(1920, 1080, QImage.Format.Format_RGB32)
+        source.fill(Qt.GlobalColor.white)
+        dialog.source_video_widget.frame_image = source
+        dialog._source_region_selected(0, 0.25, 0.25, 0.25, 0.25)
+
+        self.assertIn("480 × 270 px", dialog.zone_quality_status.text())
+        self.assertIn("1080 × 1920 px", dialog.zone_quality_status.text())
+        self.assertIn("must be enlarged", dialog.zone_quality_status.text())
         dialog.close()
 
     def test_subtitle_timeline_seeks_relative_to_clip_and_stays_bounded(self):
@@ -502,7 +940,6 @@ class SubtitleDialogTests(unittest.TestCase):
         dialog._preview_media_loaded = True
         dialog._update_preview_timelines(6_500)
         self.assertEqual(dialog.subtitle_timeline.position, 2_500)
-        self.assertEqual(dialog.general_timeline.position, 2_500)
         with (patch.object(dialog.player, "isSeekable", return_value=True),
               patch.object(dialog.player, "pause") as pause,
               patch.object(dialog.player, "setPosition") as set_position):
@@ -601,11 +1038,11 @@ class SubtitleDialogTests(unittest.TestCase):
         first = Subtitle(1000, 2500, "First", 30, "bottom")
         second = Subtitle(1000, 2500, "Second", 30, "bottom")
         dialog = SubtitleDialog((first, second), clip=Clip(0, 4000, 1, (first, second)))
-        self.assertEqual(dialog.table.columnCount(), 4)
+        self.assertEqual(dialog.table.columnCount(), 5)
         self.assertEqual([dialog.table.horizontalHeaderItem(column).text()
                           for column in range(dialog.table.columnCount())],
                          ["Start (HH:MM:SS.mmm)", "End (HH:MM:SS.mmm)",
-                          "Subtitle text", "Size"])
+                          "Subtitle text", "Size", "Font"])
         self.assertEqual(dialog.table.cellWidget(0, 3).value(), 30)
         self.assertEqual(dialog.table.cellWidget(1, 3).value(), 30)
         dialog.table.setCurrentCell(0, 2)
@@ -630,7 +1067,7 @@ class SubtitleDialogTests(unittest.TestCase):
         preset = dialog.position_preset_combo
         preset.setCurrentIndex(preset.findText("Top right"))
         self.assertEqual((dialog.subtitle_x_slider.value(), dialog.subtitle_y_slider.value()), (88, 12))
-        self.assertEqual(dialog.table.columnCount(), 4)
+        self.assertEqual(dialog.table.columnCount(), 5)
         dialog._accept_if_valid()
         self.assertEqual((dialog.subtitles[0].position_x, dialog.subtitles[0].position_y), (0.88, 0.12))
         self.assertEqual(dialog.subtitles[0].position, "bottom")
@@ -716,15 +1153,15 @@ class SubtitleDialogTests(unittest.TestCase):
         self.assertEqual(dialog._subtitle_positions[0], "top")
         self.assertEqual(dialog._subtitle_custom_positions[0], (0.5, 0.12))
         self.assertGreaterEqual(dialog.general_video_widget.minimumWidth(), 0)
-        self.assertGreaterEqual(dialog.video_widget.minimumWidth(), 640)
+        self.assertEqual(dialog.video_widget.minimumWidth(), 480)
         dialog.player.stop()
         dialog.table.item(0, 2).setText("Corrected")
         dialog.add_subtitle()
         dialog.table.item(1, 2).setText("Added")
         dialog._accept_if_valid()
         self.assertEqual(dialog.subtitles, (
-            Subtitle(1000, 2500, "Corrected", 36, "top", 0.5, 0.12),
-            Subtitle(2500, 4500, "Added", 36, "top", 0.5, 0.12),
+            Subtitle(1000, 2500, "Corrected", 36, "top", 0.5, 0.12, "DejaVu Sans"),
+            Subtitle(2500, 4500, "Added", 36, "top", 0.5, 0.12, "DejaVu Sans"),
         ))
         dialog.close()
 
@@ -753,6 +1190,19 @@ class ExportDialogTests(unittest.TestCase):
         if self.previous_orientation is not None:
             self.settings.setValue("subtitles/export_orientation", self.previous_orientation)
         self.settings.sync()
+
+    def test_export_dialog_can_select_only_requested_clips(self):
+        first, second = Clip(0, 1000, 1), Clip(1000, 2000, 2)
+        dialog = ExportDialog("/tmp/source.mp4", [first, second])
+        dialog.clip_checks[0].setChecked(False)
+        dialog.clip_checks[1].setChecked(True)
+        with patch("app.ui.export_dialog.VideoExportWorker") as worker_class, \
+             patch("app.ui.export_dialog.QMessageBox.warning"):
+            dialog.start_export()
+        args = worker_class.call_args.args
+        self.assertEqual(args[1], [second])
+        self.assertEqual(args[3], ("clip_002.mp4",))
+        dialog.close()
 
     def test_default_folder_format_quality_and_names(self):
         with tempfile.TemporaryDirectory() as directory:

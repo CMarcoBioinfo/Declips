@@ -1,9 +1,12 @@
 """Modèle léger d'un segment repéré dans une vidéo."""
 
 from dataclasses import dataclass, field
+import math
 
 from app.models.subtitle import Subtitle
 from app.models.video_composition import VideoComposition
+from app.models.video_overlay import VideoOverlay
+from app.models.video_view import VideoView
 
 
 @dataclass(frozen=True)
@@ -20,23 +23,51 @@ class Clip:
     landscape_composition: VideoComposition = field(default_factory=VideoComposition)
     subtitle_x: float = 0.5
     subtitle_y: float = 0.88
+    subtitle_font_family: str = "DejaVu Sans"
+    overlays: tuple[VideoOverlay, ...] = field(default_factory=tuple)
+    dual_region: bool = False
+    camera_region: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 0.5)
+    gameplay_region: tuple[float, float, float, float] = (0.0, 0.5, 1.0, 0.5)
+    video_views: tuple[VideoView, ...] = field(default_factory=tuple)
 
     def __post_init__(self):
         object.__setattr__(self, "subtitles", tuple(self.subtitles))
+        if not isinstance(self.subtitle_font_family, str) or not self.subtitle_font_family.strip():
+            raise ValueError("La police des sous-titres est invalide.")
+        object.__setattr__(self, "subtitle_font_family", self.subtitle_font_family.strip())
+        object.__setattr__(self, "overlays", tuple(self.overlays))
+        if any(not isinstance(item, VideoOverlay) for item in self.overlays):
+            raise ValueError("Le clip contient une superposition invalide.")
+        if any(item.end_ms is not None and item.end_ms > self.duration_ms for item in self.overlays):
+            raise ValueError("Les superpositions doivent rester dans la durée du clip.")
+        if not isinstance(self.dual_region, bool):
+            raise ValueError("Le mode caméra/jeu doit être booléen.")
+        for region in (self.camera_region, self.gameplay_region):
+            if (not isinstance(region, (tuple, list)) or len(region) != 4
+                    or any(isinstance(value, bool) or not isinstance(value, (int, float))
+                           or not math.isfinite(value) for value in region)
+                    or region[0] < 0 or region[1] < 0 or region[2] <= 0 or region[3] <= 0
+                    or region[0] + region[2] > 1 or region[1] + region[3] > 1):
+                raise ValueError("Les zones caméra/jeu doivent être des rectangles normalisés valides.")
+        object.__setattr__(self, "camera_region", tuple(float(value) for value in self.camera_region))
+        object.__setattr__(self, "gameplay_region", tuple(float(value) for value in self.gameplay_region))
         if any(not isinstance(subtitle, Subtitle) for subtitle in self.subtitles):
             raise ValueError("Le clip contient un sous-titre invalide.")
         object.__setattr__(self, "subtitles", tuple(
             Subtitle(item.start_ms, item.end_ms, item.text,
                      item.font_size if item.font_size is not None else self.subtitle_font_size,
                      item.position if item.position is not None else self.subtitle_position,
-                     item.position_x, item.position_y)
+                     item.position_x, item.position_y, item.font_family)
             for item in self.subtitles
         ))
+        object.__setattr__(self, "video_views", tuple(self.video_views))
+        if len(self.video_views) > 5 or any(not isinstance(item, VideoView) for item in self.video_views):
+            raise ValueError("Un clip peut contenir de 0 à 5 vues vidéo valides.")
         ordered = sorted(self.subtitles, key=lambda item: (item.start_ms, item.end_ms))
         if any(item.end_ms > self.duration_ms for item in ordered):
             raise ValueError("Les sous-titres doivent rester dans la durée du clip.")
-        if not isinstance(self.subtitle_font_size, int) or not 12 <= self.subtitle_font_size <= 96:
-            raise ValueError("La taille des sous-titres doit être comprise entre 12 et 96.")
+        if not isinstance(self.subtitle_font_size, int) or not 1 <= self.subtitle_font_size <= 96:
+            raise ValueError("La taille des sous-titres doit être comprise entre 1 et 96.")
         if self.subtitle_position not in {"top", "center", "bottom"}:
             raise ValueError("La position des sous-titres est invalide.")
 

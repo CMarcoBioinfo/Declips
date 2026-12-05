@@ -361,7 +361,8 @@ class MainWindow(QWidget):
             updated = Clip(clip.start_ms, clip.end_ms, clip.number, dialog.subtitles,
                            clip.subtitle_font_size, clip.subtitle_position,
                            clip.portrait_composition, clip.landscape_composition,
-                           clip.subtitle_x, clip.subtitle_y)
+                           clip.subtitle_x, clip.subtitle_y, clip.subtitle_font_family,
+                           clip.overlays, clip.dual_region, clip.camera_region, clip.gameplay_region, clip.video_views)
         orientation = dialog.orientation_combo.currentData()
         self.settings.setValue("subtitles/export_orientation", orientation)
         return updated, orientation
@@ -392,7 +393,8 @@ class MainWindow(QWidget):
                        Clip(clip.start_ms, clip.end_ms, clip.number, dialog.subtitles,
                             clip.subtitle_font_size, clip.subtitle_position,
                             clip.portrait_composition, clip.landscape_composition,
-                            clip.subtitle_x, clip.subtitle_y))
+                            clip.subtitle_x, clip.subtitle_y, clip.subtitle_font_family,
+                            clip.overlays, clip.dual_region, clip.camera_region, clip.gameplay_region, clip.video_views))
             self._replace_clip(clip, updated)
 
     def edit_general(self, clip=None):
@@ -423,7 +425,8 @@ class MainWindow(QWidget):
         updated = Clip(clip.start_ms, clip.end_ms, clip.number, subtitles,
                        clip.subtitle_font_size, clip.subtitle_position,
                        clip.portrait_composition, clip.landscape_composition,
-                       clip.subtitle_x, clip.subtitle_y)
+                       clip.subtitle_x, clip.subtitle_y, clip.subtitle_font_family,
+                       clip.overlays, clip.dual_region, clip.camera_region, clip.gameplay_region, clip.video_views)
         self._replace_clip(clip, updated)
         self.edit_subtitles(updated)
 
@@ -507,15 +510,24 @@ class MainWindow(QWidget):
             return
         if not 0 <= start_ms < end_ms <= timeline.duration:
             return
+        duration = end_ms - start_ms
         subtitles = tuple(
-            Subtitle(item.start_ms, min(item.end_ms, end_ms - start_ms), item.text)
-            for item in clip.subtitles
-            if item.start_ms < end_ms - start_ms
+            Subtitle(item.start_ms, min(item.end_ms, duration), item.text,
+                    item.font_size, item.position, item.position_x, item.position_y, item.font_family)
+            for item in clip.subtitles if item.start_ms < duration
+        )
+        from app.models.video_overlay import VideoOverlay
+        overlays = tuple(
+            VideoOverlay(item.path, item.x, item.y, item.width,
+                         item.start_ms or 0, min(item.end_ms or duration, duration))
+            for item in clip.overlays
+            if (item.start_ms or 0) < min(item.end_ms or duration, duration)
         )
         updated_clip = Clip(start_ms, end_ms, clip.number, subtitles,
                              clip.subtitle_font_size, clip.subtitle_position,
                              clip.portrait_composition, clip.landscape_composition,
-                             clip.subtitle_x, clip.subtitle_y)
+                             clip.subtitle_x, clip.subtitle_y, clip.subtitle_font_family,
+                             overlays, clip.dual_region, clip.camera_region, clip.gameplay_region, clip.video_views)
         index = self.clips.index(clip)
         self.clips[index] = updated_clip
         self.clip_list.replace_clip(clip, updated_clip)
@@ -549,7 +561,8 @@ class MainWindow(QWidget):
                 Clip(item.start_ms, item.end_ms, number, item.subtitles,
                      item.subtitle_font_size, item.subtitle_position,
                      item.portrait_composition, item.landscape_composition,
-                     item.subtitle_x, item.subtitle_y)
+                     item.subtitle_x, item.subtitle_y, item.subtitle_font_family,
+                     item.overlays, item.dual_region, item.camera_region, item.gameplay_region, item.video_views)
                 for number, item in enumerate(self.clips, start=1)
             ]
             self.clip_list.clear()

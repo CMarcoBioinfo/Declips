@@ -16,6 +16,7 @@ from app.models.clip import Clip
 from app.models.project import Project
 from app.models.subtitle import Subtitle
 from app.models.video_composition import VideoComposition
+from app.models.video_view import VideoView
 from app.ui.main_window import MainWindow
 
 
@@ -32,9 +33,10 @@ class ProjectModelTests(unittest.TestCase):
             restored = Project.load(project_path)
 
             self.assertEqual(restored, project)
-            self.assertEqual(json.loads(project_path.read_text())["version"], 4)
+            self.assertEqual(json.loads(project_path.read_text())["version"], 7)
             self.assertEqual(restored.clips[0].subtitles, (Subtitle(0, 1200, "Hello", 36, "top"),))
             self.assertEqual(restored.clips[0].subtitle_position, "top")
+            self.assertEqual(json.loads(project_path.read_text())["version"], 7)
 
     def test_per_subtitle_styles_survive_project_save_and_reload(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -69,7 +71,7 @@ class ProjectModelTests(unittest.TestCase):
             self.assertEqual(restored.clips[0].subtitles, (Subtitle(0, 500, "Crossing", 30, "bottom"),))
             self.assertEqual(restored.clips[1].subtitles, (Subtitle(500, 1000, "Only second", 30, "bottom"),))
             restored.save(project_path)
-            self.assertEqual(json.loads(project_path.read_text())["version"], 4)
+            self.assertEqual(json.loads(project_path.read_text())["version"], 7)
 
     def test_v2_project_migrates_with_default_compositions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -85,7 +87,51 @@ class ProjectModelTests(unittest.TestCase):
             self.assertEqual(restored.clips[0].portrait_composition, VideoComposition())
             self.assertEqual(restored.clips[0].landscape_composition, VideoComposition())
             restored.save(project_path)
-            self.assertEqual(json.loads(project_path.read_text())["version"], 4)
+            self.assertEqual(json.loads(project_path.read_text())["version"], 7)
+
+    def test_visual_settings_survive_project_save_and_reload(self):
+        from app.models.video_overlay import VideoOverlay
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.mp4"
+            source.touch()
+            project_path = Path(directory) / "visuals.json"
+            clip = Clip(0, 3000, 1, subtitle_font_family="Arial",
+                        overlays=(VideoOverlay("badge.gif", 0.7, 0.2, 0.15, 500, 1800),),
+                        dual_region=True, camera_region=(0.1, 0.05, 0.8, 0.3),
+                        gameplay_region=(0.0, 0.4, 1.0, 0.6))
+            Project(str(source), (clip,)).save(project_path)
+            restored = Project.load(project_path)
+            self.assertEqual(restored.clips[0], clip)
+            self.assertEqual(json.loads(project_path.read_text())["version"], 7)
+            self.assertEqual(restored.clips[0].overlays[0].start_ms, 500)
+            self.assertEqual(restored.clips[0].overlays[0].end_ms, 1800)
+
+    def test_video_views_and_subtitle_fonts_survive_project_save_and_reload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "vod.mp4"
+            project_path = Path(directory) / "views.json"
+            subtitle = Subtitle(0, 1200, "Styled", 36, "bottom", font_family="Arial")
+            views = (VideoView(0.1, 0.2, 0.5, 0.6, 0.0, 0.0, 0.5, 1.0, "Face camera"),
+                     VideoView(0.0, 0.0, 1.0, 1.0, 0.5, 0.0, 0.5, 1.0, "Game capture"))
+            clip = Clip(0, 2000, 1, (subtitle,), video_views=views)
+            Project(str(source), (clip,)).save(project_path)
+            restored = Project.load(project_path)
+            self.assertEqual(restored.clips[0], clip)
+            self.assertEqual(json.loads(project_path.read_text())["version"], 7)
+
+    def test_unnamed_legacy_video_views_load_with_default_zone_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "vod.mp4"
+            project_path = Path(directory) / "legacy-view.json"
+            Project(str(source), (Clip(0, 1000, 1, video_views=(VideoView(),)),)).save(project_path)
+            payload = json.loads(project_path.read_text())
+            payload["clips"][0]["video_views"][0].pop("name")
+            project_path.write_text(json.dumps(payload))
+
+            restored = Project.load(project_path)
+
+            self.assertEqual(restored.clips[0].video_views[0].name, "Zone")
 
     def test_compositions_survive_project_save_and_reload(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -121,7 +167,7 @@ class ProjectModelTests(unittest.TestCase):
             project_path = Path(directory) / "invalid.json"
             for payload in (
                 "not json",
-                json.dumps({"version": 5, "source": "vod.mp4", "clips": []}),
+                json.dumps({"version": 99, "source": "vod.mp4", "clips": []}),
                 json.dumps({"version": 1, "source": "vod.mp4", "clips": [{"start_ms": 9, "end_ms": 1, "number": 1}]}),
             ):
                 with self.subTest(payload=payload):

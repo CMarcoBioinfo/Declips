@@ -14,6 +14,7 @@ class Subtitle:
     position: str | None = None
     position_x: float | None = None
     position_y: float | None = None
+    font_family: str | None = None
 
     def __post_init__(self):
         if not isinstance(self.start_ms, int) or isinstance(self.start_ms, bool) or self.start_ms < 0:
@@ -24,9 +25,9 @@ class Subtitle:
             raise ValueError("Le texte du sous-titre ne peut pas être vide.")
         if self.font_size is not None and (
             not isinstance(self.font_size, int) or isinstance(self.font_size, bool)
-            or not 12 <= self.font_size <= 96
+            or not 1 <= self.font_size <= 96
         ):
-            raise ValueError("La taille du sous-titre doit être comprise entre 12 et 96.")
+            raise ValueError("La taille du sous-titre doit être comprise entre 1 et 96.")
         if self.position is not None and self.position not in {"top", "center", "bottom"}:
             raise ValueError("La position du sous-titre est invalide.")
         for coordinate in (self.position_x, self.position_y):
@@ -35,6 +36,10 @@ class Subtitle:
                 or not 0.0 <= coordinate <= 1.0
             ):
                 raise ValueError("La position libre du sous-titre doit être comprise entre 0 et 1.")
+        if self.font_family is not None:
+            if not isinstance(self.font_family, str) or not self.font_family.strip():
+                raise ValueError("La police du sous-titre est invalide.")
+            object.__setattr__(self, "font_family", self.font_family.strip())
         if (self.position_x is None) != (self.position_y is None):
             raise ValueError("Les deux coordonnées du sous-titre doivent être définies ensemble.")
         if self.position_x is not None:

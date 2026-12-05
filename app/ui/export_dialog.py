@@ -4,7 +4,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QSettings, QTimer, QUrl, Qt, Signal
 from PySide6.QtMultimedia import QMediaPlayer, QVideoSink
-from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QCheckBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
                                QMessageBox, QProgressBar, QPushButton, QVBoxLayout)
 
 from app.ui.controls import NoWheelComboBox
@@ -129,15 +129,29 @@ class ExportDialog(QDialog):
         self.names_label = QLabel()
         layout.addWidget(self.names_label)
         self.name_edits = []
+        self.clip_checks = []
         for index, _clip in enumerate(self.clips, start=1):
             row = QHBoxLayout()
+            check = QCheckBox(self.tr("Export clip %1").replace("%1", str(index)))
+            check.setChecked(True)
             label = QLabel()
             edit = QLineEdit()
             label.setText(self.tr("Clip %1 filename").replace("%1", str(index)))
+            row.addWidget(check)
             row.addWidget(label)
             row.addWidget(edit, 1)
             layout.addLayout(row)
+            self.clip_checks.append(check)
             self.name_edits.append(edit)
+        self.select_all_button = QPushButton(self.tr("Select all"))
+        self.select_all_button.clicked.connect(lambda: self._set_all_clips_selected(True))
+        self.deselect_all_button = QPushButton(self.tr("Deselect all"))
+        self.deselect_all_button.clicked.connect(lambda: self._set_all_clips_selected(False))
+        selection_row = QHBoxLayout()
+        selection_row.addWidget(self.select_all_button)
+        selection_row.addWidget(self.deselect_all_button)
+        selection_row.addStretch(1)
+        layout.addLayout(selection_row)
         self.suggested_names = ()
         self._refresh_suggested_names(self.folder_edit.text())
         self.folder_edit.textChanged.connect(self._refresh_suggested_names)
@@ -169,6 +183,8 @@ class ExportDialog(QDialog):
         self.quality_label.setText(self.tr("Output quality"))
         self.edit_clip_button.setText(self.tr("Edit subtitles"))
         self.names_label.setText(self.tr("Output filenames (editable)"))
+        self.select_all_button.setText(self.tr("Select all"))
+        self.deselect_all_button.setText(self.tr("Deselect all"))
         self.export_button.setText(self.tr("Export"))
         self.cancel_button.setText(self.tr("Cancel"))
 
@@ -269,7 +285,14 @@ class ExportDialog(QDialog):
     def _apply_preview_composition(self):
         if not self.clips:
             return
+        clip = self.clips[self.current_clip_index]
         self.preview_widget.set_composition(self._current_composition(), self.orientation)
+        self.preview_widget.set_video_views(clip.video_views)
+        self.preview_widget.dual_region = clip.dual_region and not clip.video_views
+        self.preview_widget.camera_region = clip.camera_region
+        self.preview_widget.gameplay_region = clip.gameplay_region
+        self.preview_widget.subtitle_font_family = clip.subtitle_font_family
+        self.preview_widget.set_overlay_images(clip.overlays)
 
     def _toggle_preview(self):
         if self.preview_player.isPlaying():
@@ -357,6 +380,10 @@ class ExportDialog(QDialog):
                 edit.setText(name)
         self.suggested_names = tuple(suggested)
 
+    def _set_all_clips_selected(self, selected):
+        for checkbox in self.clip_checks:
+            checkbox.setChecked(selected)
+
     def choose_folder(self):
         folder = QFileDialog.getExistingDirectory(self, self.tr("Choose destination folder"), self.folder_edit.text())
         if folder:
@@ -367,7 +394,11 @@ class ExportDialog(QDialog):
         try:
             video_format = self.format_combo.currentData()
             quality = self.quality_combo.currentData()
-            names = validate_output_names([edit.text() for edit in self.name_edits], video_format)
+            selected = [index for index, check in enumerate(self.clip_checks) if check.isChecked()]
+            if not selected:
+                raise ValueError(self.tr("Select at least one clip to export."))
+            clips = [self.clips[index] for index in selected]
+            names = validate_output_names([self.name_edits[index].text() for index in selected], video_format)
             folder.mkdir(parents=True, exist_ok=True)
             reserved = []
             available_names = []
@@ -376,10 +407,9 @@ class ExportDialog(QDialog):
                 available_names.append(available)
                 reserved.append(available)
             names = validate_output_names(available_names, video_format)
-            for edit, name in zip(self.name_edits, names):
-                edit.setText(name)
-            self.suggested_names = names
-            self.worker = VideoExportWorker(self.source, self.clips, folder, names,
+            for index, name in zip(selected, names):
+                self.name_edits[index].setText(name)
+            self.worker = VideoExportWorker(self.source, clips, folder, names,
                                             self.progressChanged.emit, self.subtitles,
                                             video_format, quality, self.orientation)
         except (OSError, ValueError) as error:
@@ -394,6 +424,10 @@ class ExportDialog(QDialog):
         self.edit_clip_button.setEnabled(False)
         for edit in self.name_edits:
             edit.setEnabled(False)
+        for checkbox in self.clip_checks:
+            checkbox.setEnabled(False)
+        self.select_all_button.setEnabled(False)
+        self.deselect_all_button.setEnabled(False)
         self.cancel_button.setText(self.tr("Cancel export"))
         self.progress_label.setText(self.tr("Preparing export…"))
         self.worker.start()

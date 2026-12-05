@@ -1,5 +1,5 @@
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -19,6 +19,11 @@ class VideoDisplayWidget(QWidget):
     clicked = Signal()
     subtitlePositionChanged = Signal(int, float, float)
     subtitleSelected = Signal(int)
+    videoViewSelected = Signal(int)
+    videoViewChanged = Signal(int, float, float, float, float)
+    videoSourceRegionChanged = Signal(int, float, float, float, float)
+    overlaySelected = Signal(int)
+    overlayPositionChanged = Signal(int, float, float)
 
     def __init__(self, parent=None, minimum_size=(480, 270)):
         super().__init__(parent)
@@ -43,7 +48,34 @@ class VideoDisplayWidget(QWidget):
         self.common_subtitle_x = 0.5
         self.common_subtitle_y = 0.88
         self.subtitle_drag_common = False
+        self.subtitle_drag_enabled = True
+        self.subtitle_font_family = "DejaVu Sans"
+        self.overlay_images = []
+        self.overlay_movies = []
+        self._overlay_draw_items = []
+        self.overlay_drag_enabled = False
+        self._overlay_hit_rects = {}
+        self._overlay_drag_index = None
+        self._overlay_drag_target_index = -1
+        self._overlay_drag_pointer_offset = None
+        self._preview_relative_ms = 0
+        self._selected_overlay = None
+        self.dual_region = False
+        self.camera_region = (0.0, 0.0, 1.0, 0.5)
+        self.gameplay_region = (0.0, 0.5, 1.0, 0.5)
         self.subtitle_drag_index = 0
+        self.video_views = ()
+        self.composition_interaction_enabled = False
+        self.selected_video_view = -1
+        self._view_drag_index = None
+        self._view_drag_mode = None
+        self._view_drag_start = None
+        self._view_drag_rect = None
+        self._view_handle_rects = {}
+        self.source_region_selection_enabled = False
+        self.source_region_selection_index = -1
+        self._source_region_drag_start = None
+        self._source_region_drag_current = None
 
     def set_composition(self, composition=None, orientation="portrait"):
         """Actualise le cadrage rapide de l’aperçu d’export."""
@@ -51,9 +83,10 @@ class VideoDisplayWidget(QWidget):
         self.composition_orientation = orientation
         self.update()
 
-    def set_subtitle_drag_mode(self, common=True, selected_index=0):
+    def set_subtitle_drag_mode(self, common=True, selected_index=0, enabled=True):
         self.subtitle_drag_common = bool(common)
         self.subtitle_drag_index = selected_index
+        self.subtitle_drag_enabled = bool(enabled)
 
     def set_frame(self, frame):
         """Mémorise l'image décodée et programme son affichage."""
@@ -75,8 +108,14 @@ class VideoDisplayWidget(QWidget):
         painter = QPainter(self)
         painter.fillRect(self.rect(), Qt.GlobalColor.black)
 
-        if self.frame_image is not None and not self.frame_image.isNull():
-            if self.composition is not None:
+        if self.source_region_selection_enabled:
+            self._paint_source_regions(painter)
+        elif self.frame_image is not None and not self.frame_image.isNull():
+            if self.video_views:
+                self._paint_video_views(painter)
+            elif self.dual_region:
+                self._paint_dual_region(painter)
+            elif self.composition is not None:
                 target = self._composition_canvas_rect()
                 painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
                 self._paint_composed_frame(painter, target)
@@ -89,12 +128,251 @@ class VideoDisplayWidget(QWidget):
                 painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
                 painter.drawImage(target, self.frame_image)
 
+        if self.composition_interaction_enabled and self.video_views and self.selected_video_view >= 0:
+            self._paint_video_view_controls(painter)
+        self._paint_overlays(painter)
         if self.indicator:
             self._paint_indicator(painter)
         if self.subtitle_text or self.subtitle_overlays:
             self._paint_subtitle(painter)
         else:
             self._subtitle_hit_rects = {}
+
+    def set_overlay_drag_index(self, index):
+        """Détermine quelle incrustation est sélectionnable et déplaçable."""
+        self._overlay_drag_target_index = index
+        items = self._overlay_draw_items_for_current_time()
+        self._selected_overlay = items[index][0] if 0 <= index < len(items) else None
+        self.update()
+
+    def set_overlay_preview_time(self, relative_ms):
+        self._preview_relative_ms = max(0, int(relative_ms))
+        self.update()
+
+    def set_overlay_drag_enabled(self, enabled):
+        """Autorise le glisser-déposer des incrustations dans l’aperçu."""
+        self.overlay_drag_enabled = bool(enabled)
+        if not self.overlay_drag_enabled:
+            self._overlay_drag_index = None
+            self._overlay_drag_pointer_offset = None
+        self.update()
+
+    def _overlay_rect(self, overlay, image):
+        canvas = self._composition_canvas_rect()
+        width = max(1, round(canvas.width() * overlay.width))
+        height = max(1, round(width * image.height() / max(1, image.width())))
+        left = round(canvas.left() + canvas.width() * overlay.x)
+        top = round(canvas.top() + canvas.height() * overlay.y)
+        from PySide6.QtCore import QRect
+        return QRect(left, top, width, height)
+
+    def _overlay_draw_items_for_current_time(self):
+        return tuple(
+            (overlay, source, animated)
+            for overlay, source, animated in self._overlay_draw_items
+            if (overlay.start_ms is None or overlay.start_ms <= self._preview_relative_ms
+                < overlay.end_ms or overlay == self._selected_overlay)
+        )
+
+    def set_video_views(self, views):
+        """Configure les vues personnalisées de l’aperçu de composition."""
+        self.video_views = tuple(views)
+        if self.selected_video_view >= len(self.video_views):
+            self.selected_video_view = len(self.video_views) - 1
+        self.update()
+
+    def set_source_region_selection(self, enabled, index=-1, views=()):
+        """Active le traçage d’une zone source et affiche les zones existantes."""
+        self.source_region_selection_enabled = bool(enabled)
+        self.source_region_selection_index = index if enabled else -1
+        self.video_views = tuple(views)
+        self.update()
+
+    def _source_image_rect(self):
+        if self.frame_image is None or self.frame_image.isNull():
+            return self.rect()
+        size = self.frame_image.size()
+        size.scale(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        target = self.rect()
+        target.setSize(size)
+        target.moveCenter(self.rect().center())
+        return target
+
+    def _paint_source_regions(self, painter):
+        if self.frame_image is None or self.frame_image.isNull():
+            return
+        target = self._source_image_rect()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.drawImage(target, self.frame_image)
+        for index, view in enumerate(self.video_views):
+            rect = target.adjusted(round(target.width() * view.source_x),
+                                   round(target.height() * view.source_y),
+                                   -round(target.width() * (1 - view.source_x - view.source_width)),
+                                   -round(target.height() * (1 - view.source_y - view.source_height)))
+            color = QColor(255, 205, 40) if index == self.source_region_selection_index else QColor(50, 220, 255)
+            painter.save()
+            painter.setPen(QPen(color, 3 if index == self.source_region_selection_index else 2))
+            painter.setBrush(QColor(color.red(), color.green(), color.blue(), 38 if index == self.source_region_selection_index else 16))
+            painter.drawRect(rect.adjusted(1, 1, -1, -1))
+            painter.setPen(QPen(color))
+            label_rect = rect.adjusted(4, 3, -4, -3)
+            painter.drawText(label_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+                             f"{index + 1}. {view.name}")
+            painter.restore()
+        if self._source_region_drag_start is not None and self._source_region_drag_current is not None:
+            painter.save()
+            painter.setPen(QPen(QColor(255, 205, 40), 2, Qt.PenStyle.DashLine))
+            painter.setBrush(QColor(255, 205, 40, 45))
+            left = min(self._source_region_drag_start.x(), self._source_region_drag_current.x())
+            top = min(self._source_region_drag_start.y(), self._source_region_drag_current.y())
+            width = abs(self._source_region_drag_current.x() - self._source_region_drag_start.x())
+            height = abs(self._source_region_drag_current.y() - self._source_region_drag_start.y())
+            painter.drawRect(left, top, width, height)
+            painter.restore()
+
+    def _source_position(self, point):
+        target = self._source_image_rect()
+        x = min(1.0, max(0.0, (point.x() - target.left()) / max(1, target.width())))
+        y = min(1.0, max(0.0, (point.y() - target.top()) / max(1, target.height())))
+        return x, y
+
+    def set_composition_interaction(self, enabled):
+        """Active la sélection et l’édition directe des rectangles de vue."""
+        self.composition_interaction_enabled = bool(enabled)
+        if not self.composition_interaction_enabled:
+            self.set_selected_video_view(-1)
+        elif self.video_views and self.selected_video_view < 0:
+            self.set_selected_video_view(0)
+        self.update()
+
+    def set_selected_video_view(self, index):
+        """Met en évidence la vue active et ses poignées de redimensionnement."""
+        self.selected_video_view = index if 0 <= index < len(self.video_views) else -1
+        self.update()
+
+    def _video_view_rect(self, view):
+        canvas = self._composition_canvas_rect()
+        return canvas.adjusted(round(canvas.width() * view.x),
+                               round(canvas.height() * view.y),
+                               -round(canvas.width() * (1 - view.x - view.width)),
+                               -round(canvas.height() * (1 - view.y - view.height)))
+
+    def _video_view_handle_rect(self, view):
+        """Calcule la zone de redimensionnement à partir du rectangle de la vue."""
+        rect = self._video_view_rect(view)
+        size = max(10, min(16, min(rect.width(), rect.height()) // 5))
+        return rect.adjusted(rect.width() - size, rect.height() - size, 0, 0).adjusted(-5, -5, 5, 5)
+
+    def _paint_video_view_controls(self, painter):
+        self._view_handle_rects = {}
+        for index, view in enumerate(self.video_views):
+            rect = self._video_view_rect(view)
+            color = QColor(255, 205, 40) if index == self.selected_video_view else QColor(255, 255, 255, 180)
+            painter.save()
+            painter.setBrush(QColor(color.red(), color.green(), color.blue(), 36 if index == self.selected_video_view else 12))
+            painter.setPen(QPen(color, 3 if index == self.selected_video_view else 1))
+            painter.drawRect(rect.adjusted(1, 1, -1, -1))
+            label_height = min(24, max(0, rect.height() - 6))
+            if label_height:
+                painter.fillRect(rect.adjusted(3, 3, -3, -(rect.height() - label_height - 3)),
+                                 QColor(0, 0, 0, 145))
+            painter.setPen(QPen(color))
+            painter.drawText(rect.adjusted(8, 4, -8, -4),
+                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+                             f"{index + 1}. {view.name}")
+            if index == self.selected_video_view:
+                handle = self._video_view_handle_rect(view)
+                painter.fillRect(handle.adjusted(5, 5, -5, -5), color)
+                self._view_handle_rects[index] = handle
+            painter.restore()
+
+    def _paint_video_views(self, painter):
+        canvas = self._composition_canvas_rect()
+        painter.fillRect(canvas, Qt.GlobalColor.black)
+        image = self.frame_image
+        for view in self.video_views:
+            left = min(image.width() - 1, round(image.width() * view.source_x))
+            top = min(image.height() - 1, round(image.height() * view.source_y))
+            source = image.copy(left, top,
+                                max(1, min(image.width() - left, round(image.width() * view.source_width))),
+                                max(1, min(image.height() - top, round(image.height() * view.source_height))))
+            target = canvas.adjusted(round(canvas.width() * view.x),
+                                     round(canvas.height() * view.y),
+                                     -round(canvas.width() * (1 - view.x - view.width)),
+                                     -round(canvas.height() * (1 - view.y - view.height)))
+            fitted = source.scaled(target.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                                   Qt.TransformationMode.SmoothTransformation)
+            destination = target
+            destination.setSize(fitted.size())
+            destination.moveCenter(target.center())
+            painter.drawImage(destination, fitted)
+
+    def _paint_dual_region(self, painter):
+        """Peint la même image dans deux régions choisies du canevas final."""
+        canvas = self._composition_canvas_rect()
+        painter.fillRect(canvas, Qt.GlobalColor.black)
+        image = self.frame_image
+        pane_height = canvas.height() // 2
+        regions = tuple((view.source_x, view.source_y, view.source_width, view.source_height)
+                        for view in self.video_views) if self.video_views else (self.camera_region, self.gameplay_region)
+        for index, region in enumerate(regions):
+            x, y, width, height = region
+            target = canvas.adjusted(0, index * pane_height, 0,
+                                     0 if index else -pane_height)
+            source = image.copy(round(image.width() * x), round(image.height() * y),
+                                max(1, round(image.width() * width)),
+                                max(1, round(image.height() * height)))
+            painter.drawImage(target, source.scaled(target.size(),
+                               Qt.AspectRatioMode.IgnoreAspectRatio,
+                               Qt.TransformationMode.SmoothTransformation))
+
+    def _paint_overlays(self, painter):
+        """Dessine les images et images animées superposées au canevas."""
+        self._overlay_hit_rects = {}
+        for index, (overlay, source, animated) in enumerate(
+                self._overlay_draw_items_for_current_time()):
+            image = source.currentImage() if animated else source
+            if image.isNull():
+                continue
+            rect = self._overlay_rect(overlay, image)
+            painter.drawImage(rect, image.scaled(rect.size(),
+                               Qt.AspectRatioMode.KeepAspectRatio,
+                               Qt.TransformationMode.SmoothTransformation))
+            if self.overlay_drag_enabled and index == self._overlay_drag_target_index:
+                self._overlay_hit_rects[index] = rect
+        if self.overlay_drag_enabled and self._overlay_hit_rects:
+            painter.save()
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(255, 205, 40, 210), 2, Qt.PenStyle.DashLine))
+            for rect in self._overlay_hit_rects.values():
+                painter.drawRect(rect.adjusted(1, 1, -1, -1))
+            painter.restore()
+
+    def set_overlay_images(self, overlays):
+        """Charge les fichiers d’image utilisés par les superpositions de l’aperçu."""
+        from PySide6.QtGui import QImage
+        from PySide6.QtGui import QMovie
+        for _overlay, movie in self.overlay_movies:
+            movie.stop()
+            movie.deleteLater()
+        self.overlay_images = []
+        self.overlay_movies = []
+        self._overlay_draw_items = []
+        for overlay in overlays:
+            if overlay.path.lower().endswith(".gif"):
+                movie = QMovie(overlay.path)
+                movie.setCacheMode(QMovie.CacheMode.CacheAll)
+                if movie.isValid():
+                    movie.frameChanged.connect(self.update)
+                    movie.start()
+                    self.overlay_movies.append((overlay, movie))
+                    self._overlay_draw_items.append((overlay, movie, True))
+                    continue
+            image = QImage(overlay.path)
+            if not image.isNull():
+                self.overlay_images.append((overlay, image))
+                self._overlay_draw_items.append((overlay, image, False))
+        self.update()
 
     def _composition_canvas_rect(self):
         """Renvoie le canevas 9:16 ou 16:9 centré dans la surface d’aperçu."""
@@ -188,6 +466,7 @@ class VideoDisplayWidget(QWidget):
         self.subtitle_overlays = []
         self._subtitle_coordinates = []
         self._subtitle_source_indices = []
+        self._subtitle_font_families = []
         self._subtitle_hit_rects = {}
         self.update()
 
@@ -198,6 +477,7 @@ class VideoDisplayWidget(QWidget):
             (item.text, item.font_size or 30, item.position or "bottom")
             for item in subtitles
         ]
+        self._subtitle_font_families = [item.font_family for item in subtitles]
         self._subtitle_coordinates = [
             (item.position_x, item.position_y) for item in subtitles
         ]
@@ -216,8 +496,11 @@ class VideoDisplayWidget(QWidget):
             for index, (text, font_size, position) in enumerate(self.subtitle_overlays):
                 position_x, position_y = coordinates[index] if index < len(coordinates) else (None, None)
                 source_index = source_indices[index] if index < len(source_indices) else index
+                family = (self._subtitle_font_families[index]
+                          if index < len(self._subtitle_font_families) else None)
                 self._paint_subtitle_item(
-                    painter, text, font_size, position, position_x, position_y, source_index
+                    painter, text, font_size, position, position_x, position_y, source_index,
+                    family
                 )
             return
         self._paint_subtitle_item(
@@ -226,7 +509,7 @@ class VideoDisplayWidget(QWidget):
         )
 
     def _paint_subtitle_item(self, painter, subtitle_text, font_size, position,
-                             position_x=None, position_y=None, source_index=None):
+                             position_x=None, position_y=None, source_index=None, font_family=None):
         """Dessine des sous-titres centrés, automatiquement ajustés et renvoyés à la ligne."""
         if self.composition is not None:
             # Les coordonnées de position sont exprimées dans le canevas final,
@@ -247,18 +530,18 @@ class VideoDisplayWidget(QWidget):
                  int(Qt.AlignmentFlag.AlignHCenter) | int(Qt.AlignmentFlag.AlignTop))
 
         painter.save()
-        font = QFont("DejaVu Sans")
+        font = QFont(font_family or self.subtitle_font_family)
         font.setBold(True)
-        font.setPixelSize(max(12, round(font_size * video_rect.width() / 1080)))
+        font.setPixelSize(max(1, round(font_size * video_rect.width() / 1080)))
         bounds = None
         while True:
             painter.setFont(font)
             metrics = painter.fontMetrics()
             bounds = metrics.boundingRect(target.x(), target.y(), target.width(), max_height,
                                           flags, subtitle_text)
-            if bounds.height() <= max_height or font.pixelSize() <= 12:
+            if bounds.height() <= max_height or font.pixelSize() <= 1:
                 break
-            font.setPixelSize(max(12, font.pixelSize() - 1))
+            font.setPixelSize(max(1, font.pixelSize() - 1))
 
         if position_x is not None and position_y is not None:
             text_rect = target
@@ -333,7 +616,39 @@ class VideoDisplayWidget(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            for index, rect in reversed(tuple(self._subtitle_hit_rects.items())):
+            point = event.position().toPoint()
+            if self.source_region_selection_enabled:
+                target = self._source_image_rect()
+                if target.contains(point) and self.source_region_selection_index >= 0:
+                    self._source_region_drag_start = point
+                    self._source_region_drag_current = point
+                    self.grabMouse()
+                    self.update()
+                    event.accept()
+                    return
+                event.accept()
+                return
+            overlay_index = next(
+                (index for index, rect in reversed(tuple(self._overlay_hit_rects.items()))
+                 if rect.contains(point)),
+                None,
+            ) if self.overlay_drag_enabled else None
+            if overlay_index is not None:
+                items = self._overlay_draw_items_for_current_time()
+                overlay = items[overlay_index][0]
+                selected_index = next((index for index, item in enumerate(items)
+                                       if item[0] == overlay), overlay_index)
+                rect = self._overlay_hit_rects[overlay_index]
+                self.overlaySelected.emit(selected_index)
+                self._overlay_drag_index = selected_index
+                self._overlay_drag_pointer_offset = (
+                    event.position().x() - rect.left(),
+                    event.position().y() - rect.top(),
+                )
+                self.grabMouse()
+                event.accept()
+                return
+            for index, rect in reversed(tuple(self._subtitle_hit_rects.items())) if self.subtitle_drag_enabled else ():
                 if rect.contains(event.position().toPoint()):
                     self.subtitleSelected.emit(index)
                     self._subtitle_drag_index = index
@@ -345,10 +660,75 @@ class VideoDisplayWidget(QWidget):
                     self.grabMouse()
                     event.accept()
                     return
+            if self.composition_interaction_enabled and self.video_views:
+                point = event.position().toPoint()
+                hit_index = next(
+                    (index for index in reversed(range(len(self.video_views)))
+                     if self._video_view_rect(self.video_views[index]).contains(point)),
+                    None,
+                )
+                if hit_index is not None:
+                    self.set_selected_video_view(hit_index)
+                    self.videoViewSelected.emit(hit_index)
+                    self._view_drag_index = hit_index
+                    self._view_drag_mode = (
+                        "resize" if self._video_view_handle_rect(
+                            self.video_views[hit_index]
+                        ).contains(point) else "move"
+                    )
+                    view = self.video_views[hit_index]
+                    self._view_drag_start = point
+                    self._view_drag_rect = (view.x, view.y, view.width, view.height)
+                    self.grabMouse()
+                    event.accept()
+                    return
             self.clicked.emit()
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self._source_region_drag_start is not None:
+            target = self._source_image_rect()
+            point = event.position().toPoint()
+            self._source_region_drag_current = type(point)(
+                min(target.right(), max(target.left(), point.x())),
+                min(target.bottom(), max(target.top(), point.y())),
+            )
+            self.update()
+            event.accept()
+            return
+        if self._overlay_drag_index is not None:
+            items = self._overlay_draw_items_for_current_time()
+            if not 0 <= self._overlay_drag_index < len(items):
+                return
+            canvas = self._composition_canvas_rect()
+            offset_x, offset_y = self._overlay_drag_pointer_offset
+            x = min(0.99, max(0.0, (
+                event.position().x() - offset_x - canvas.left()
+            ) / max(1, canvas.width())))
+            y = min(0.99, max(0.0, (
+                event.position().y() - offset_y - canvas.top()
+            ) / max(1, canvas.height())))
+            self.overlayPositionChanged.emit(self._overlay_drag_index, x, y)
+            event.accept()
+            return
+        if self._view_drag_index is not None:
+            canvas = self._composition_canvas_rect()
+            dx = (event.position().x() - self._view_drag_start.x()) / max(1, canvas.width())
+            dy = (event.position().y() - self._view_drag_start.y()) / max(1, canvas.height())
+            x0, y0, width0, height0 = self._view_drag_rect
+            if self._view_drag_mode == "move":
+                x = min(1 - width0, max(0, x0 + dx))
+                y = min(1 - height0, max(0, y0 + dy))
+                width, height = width0, height0
+            else:
+                min_width = min(0.05, 1 - x0)
+                min_height = min(0.05, 1 - y0)
+                width = min(1 - x0, max(min_width, width0 + dx))
+                height = min(1 - y0, max(min_height, height0 + dy))
+                x, y = x0, y0
+            self.videoViewChanged.emit(self._view_drag_index, x, y, width, height)
+            event.accept()
+            return
         if self._subtitle_drag_offset is not None:
             rect = self._composition_canvas_rect() if self.composition is not None else self.rect()
             offset_x, offset_y = self._subtitle_drag_pointer_offset
@@ -361,6 +741,34 @@ class VideoDisplayWidget(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self._source_region_drag_start is not None:
+            start_x, start_y = self._source_position(self._source_region_drag_start)
+            end_x, end_y = self._source_position(self._source_region_drag_current)
+            left, right = sorted((start_x, end_x))
+            top, bottom = sorted((start_y, end_y))
+            if right - left >= 0.01 and bottom - top >= 0.01:
+                self.videoSourceRegionChanged.emit(
+                    self.source_region_selection_index, left, top, right - left, bottom - top
+                )
+            self._source_region_drag_start = None
+            self._source_region_drag_current = None
+            self.releaseMouse()
+            self.update()
+            event.accept()
+            return
+        if self._overlay_drag_index is not None:
+            self._overlay_drag_index = None
+            self._overlay_drag_pointer_offset = None
+            self.releaseMouse()
+            event.accept()
+            return
+        if self._view_drag_index is not None:
+            self._view_drag_index = None
+            self._view_drag_mode = None
+            self._view_drag_start = None
+            self.releaseMouse()
+            event.accept()
+            return
         if self._subtitle_drag_offset is not None:
             self._subtitle_drag_offset = None
             self._subtitle_drag_pointer_offset = None

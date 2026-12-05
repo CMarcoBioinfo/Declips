@@ -72,6 +72,22 @@
         <translation>Nom du clip %1</translation>
     </message>
     <message>
+        <source>Export clip %1</source>
+        <translation>Exporter le clip %1</translation>
+    </message>
+    <message>
+        <source>Select all</source>
+        <translation>Tout sélectionner</translation>
+    </message>
+    <message>
+        <source>Deselect all</source>
+        <translation>Tout désélectionner</translation>
+    </message>
+    <message>
+        <source>Select at least one clip to export.</source>
+        <translation>Sélectionnez au moins un clip à exporter.</translation>
+    </message>
+    <message>
         <source>Export</source>
         <translation>Exporter</translation>
     </message>
@@ -486,6 +502,74 @@
         <translation>Général</translation>
     </message>
     <message>
+        <source>View layout (two to five views)</source>
+        <translation>Disposition des vues (deux à cinq vues)</translation>
+    </message>
+    <message>
+        <source>Edit a view</source>
+        <translation>Modifier une vue</translation>
+    </message>
+    <message>
+        <source>Remove</source>
+        <translation>Supprimer</translation>
+    </message>
+    <message>
+        <source>Copy view</source>
+        <translation>Copier la vue</translation>
+    </message>
+    <message>
+        <source>Paste view</source>
+        <translation>Coller la vue</translation>
+    </message>
+    <message>
+        <source>Stack vertically</source>
+        <translation>Empiler verticalement</translation>
+    </message>
+    <message>
+        <source>Place side by side</source>
+        <translation>Placer côte à côte</translation>
+    </message>
+    <message>
+        <source>Apply layout</source>
+        <translation>Appliquer la disposition</translation>
+    </message>
+    <message>
+        <source>Crop left</source>
+        <translation>Recadrage à gauche</translation>
+    </message>
+    <message>
+        <source>Crop top</source>
+        <translation>Recadrage en haut</translation>
+    </message>
+    <message>
+        <source>Crop width</source>
+        <translation>Largeur du recadrage</translation>
+    </message>
+    <message>
+        <source>Crop height</source>
+        <translation>Hauteur du recadrage</translation>
+    </message>
+    <message>
+        <source>Output left</source>
+        <translation>Position de sortie à gauche</translation>
+    </message>
+    <message>
+        <source>Output top</source>
+        <translation>Position de sortie en haut</translation>
+    </message>
+    <message>
+        <source>Output width</source>
+        <translation>Largeur de sortie</translation>
+    </message>
+    <message>
+        <source>Output height</source>
+        <translation>Hauteur de sortie</translation>
+    </message>
+    <message>
+        <source>Two-region split (alternative)</source>
+        <translation>Division en deux zones (alternative)</translation>
+    </message>
+    <message>
         <source>Clip start</source>
         <translation>Début du clip</translation>
     </message>
@@ -660,6 +744,258 @@
     <message>
         <source>Apply to all</source>
         <translation>Appliquer à tous</translation>
+    </message>
+    <message>
+        <source>Transcribing subtitles…</source>
+        <translation>Génération des sous-titres…</translation>
+    </message>
+    <message>
+        <source>Automatic subtitles require faster-whisper. Install requirements.txt and retry.</source>
+        <translation>La génération automatique nécessite faster-whisper. Installez requirements.txt puis réessayez.</translation>
+    </message>
+    <message>
+        <source>FFmpeg is required to extract audio for a clip.</source>
+        <translation>FFmpeg est nécessaire pour extraire l’audio du clip.</translation>
+    </message>
+    <message>
+        <source>No speech was detected in this clip.</source>
+        <translation>Aucune parole n’a été détectée dans ce clip.</translation>
+    </message>
+    <message>
+        <source>Subtitle transcription failed</source>
+        <translation>Échec de la transcription</translation>
+    </message>
+    <message>
+        <source>Subtitle font</source>
+        <translation>Police des sous-titres</translation>
+    </message>
+    <message>
+        <source>Font</source>
+        <translation>Police</translation>
+    </message>
+    <message>
+        <source>Apply font to all</source>
+        <translation>Appliquer la police à tous</translation>
+    </message>
+    <message>
+        <source>Apply selected font to all subtitles</source>
+        <translation>Appliquer la police choisie à tous les sous-titres</translation>
+    </message>
+    <message>
+        <source>Select a zone to see its source and output resolution.</source>
+        <translation>Sélectionnez une zone pour voir la résolution de sa source et de sa sortie.</translation>
+    </message>
+    <message>
+        <source>Workflow: add a zone → draw its source crop → move/resize it in the output.</source>
+        <translation>Étapes : ajouter une zone → tracer son recadrage source → la déplacer ou la redimensionner dans la sortie.</translation>
+    </message>
+    <message>
+        <source>1. Source — draw the area to keep</source>
+        <translation>1. Source — tracez la zone à conserver</translation>
+    </message>
+    <message>
+        <source>2. Output — drag to move, corner handle to resize</source>
+        <translation>2. Sortie — faites glisser pour déplacer, tirez la poignée d’angle pour redimensionner</translation>
+    </message>
+    <message>
+        <source>Video views (up to 5)</source>
+        <translation>Vues vidéo (jusqu’à 5)</translation>
+    </message>
+    <message>
+        <source>Add generic zones, draw each source area, then place it on the short canvas.</source>
+        <translation>Ajoutez des zones génériques, dessinez leur zone source, puis placez-les sur le canevas vertical.</translation>
+    </message>
+    <message>
+        <source>Source video — drag to select a zone</source>
+        <translation>Vidéo source — faites glisser pour sélectionner une zone</translation>
+    </message>
+    <message>
+        <source>Short composition — drag zones to place them</source>
+        <translation>Composition courte — faites glisser les zones pour les placer</translation>
+    </message>
+    <message>
+        <source>Select zone</source>
+        <translation>Sélectionner une zone</translation>
+    </message>
+    <message>
+        <source>+ Add zone</source>
+        <translation>+ Ajouter une zone</translation>
+    </message>
+    <message>
+        <source>Rename zone</source>
+        <translation>Renommer la zone</translation>
+    </message>
+    <message>
+        <source>Remove zone</source>
+        <translation>Supprimer la zone</translation>
+    </message>
+    <message>
+        <source>Activate this, then drag a rectangle directly on the source preview.</source>
+        <translation>Activez ce bouton, puis tracez un rectangle directement sur l’aperçu source.</translation>
+    </message>
+    <message>
+        <source>Drawing crop… drag on the source preview</source>
+        <translation>Recadrage en cours… faites glisser sur l’aperçu source</translation>
+    </message>
+    <message>
+        <source>Draw crop in source preview</source>
+        <translation>Tracer le recadrage dans l’aperçu source</translation>
+    </message>
+    <message>
+        <source>1. SOURCE — drag a rectangle to choose pixels</source>
+        <translation>1. SOURCE — tracez un rectangle pour choisir les pixels</translation>
+    </message>
+    <message>
+        <source>1. SOURCE — selected zone is outlined</source>
+        <translation>1. SOURCE — la zone sélectionnée est encadrée</translation>
+    </message>
+    <message>
+        <source>Crop saved — draw again to adjust it.</source>
+        <translation>Recadrage enregistré — tracez à nouveau pour le modifier.</translation>
+    </message>
+    <message>
+        <source>2. OUTPUT — selected: %1; drag to move, corner to resize</source>
+        <translation>2. SORTIE — sélection : %1 ; faites glisser pour déplacer, tirez l’angle pour redimensionner</translation>
+    </message>
+    <message>
+        <source>Select source area</source>
+        <translation>Sélectionner la zone source</translation>
+    </message>
+    <message>
+        <source>Draw source area…</source>
+        <translation>Dessiner la zone source…</translation>
+    </message>
+    <message>
+        <source>Add a zone to begin. The source preview is not enlarged.</source>
+        <translation>Ajoutez une zone pour commencer. L’aperçu source n’est pas agrandi.</translation>
+    </message>
+    <message>
+        <source>Selected: %1. Draw the source crop, then place it in the output preview.</source>
+        <translation>Sélection : %1. Tracez le recadrage source, puis placez-le dans l’aperçu de sortie.</translation>
+    </message>
+    <message>
+        <source>%1: source crop %2 × %3 px → output area %4 × %5 px at 1080p.</source>
+        <translation>%1 : recadrage source de %2 × %3 px → zone de sortie de %4 × %5 px en 1080p.</translation>
+    </message>
+    <message>
+        <source>This crop must be enlarged; fine detail cannot be recovered from the source.</source>
+        <translation>Ce recadrage doit être agrandi ; les détails perdus ne peuvent pas être recréés.</translation>
+    </message>
+    <message>
+        <source>The source has enough pixels for this 1080p area; preview softness may be from scaling to fit the editor.</source>
+        <translation>La source contient assez de pixels pour cette zone en 1080p ; le flou de l’aperçu peut venir de sa réduction dans l’éditeur.</translation>
+    </message>
+    <message>
+        <source>Zone %1</source>
+        <translation>Zone %1</translation>
+    </message>
+    <message>
+        <source>Zone name</source>
+        <translation>Nom de la zone</translation>
+    </message>
+    <message>
+        <source>Main area with inset</source>
+        <translation>Zone principale avec incrustation</translation>
+    </message>
+    <message>
+        <source>Image/GIF overlays</source>
+        <translation>Incrustations image/GIF</translation>
+    </message>
+    <message>
+        <source>Image/GIF overlays are separate from video views.</source>
+        <translation>Les incrustations image/GIF sont indépendantes des vues vidéo.</translation>
+    </message>
+    <message>
+        <source>+ Add view</source>
+        <translation>+ Ajouter une vue</translation>
+    </message>
+    <message>
+        <source>Remove view</source>
+        <translation>Supprimer la vue</translation>
+    </message>
+    <message>
+        <source>View %1</source>
+        <translation>Vue %1</translation>
+    </message>
+    <message>
+        <source>Source X</source>
+        <translation>Source X</translation>
+    </message>
+    <message>
+        <source>Source Y</source>
+        <translation>Source Y</translation>
+    </message>
+    <message>
+        <source>Source width</source>
+        <translation>Largeur de la source</translation>
+    </message>
+    <message>
+        <source>Source height</source>
+        <translation>Hauteur de la source</translation>
+    </message>
+    <message>
+        <source>Output X</source>
+        <translation>Sortie X</translation>
+    </message>
+    <message>
+        <source>Output Y</source>
+        <translation>Sortie Y</translation>
+    </message>
+    <message>
+        <source>Vertical arrangement</source>
+        <translation>Disposition verticale</translation>
+    </message>
+    <message>
+        <source>Horizontal arrangement</source>
+        <translation>Disposition horizontale</translation>
+    </message>
+    <message>
+        <source>Arrange views</source>
+        <translation>Disposer les vues</translation>
+    </message>
+    <message>
+        <source>Generate subtitles</source>
+        <translation>Générer les sous-titres</translation>
+    </message>
+    <message>
+        <source>Camera and gameplay from this video</source>
+        <translation>Caméra et jeu depuis cette vidéo</translation>
+    </message>
+    <message>
+        <source>Camera region</source>
+        <translation>Zone caméra</translation>
+    </message>
+    <message>
+        <source>Gameplay region</source>
+        <translation>Zone de jeu</translation>
+    </message>
+    <message>
+        <source>Add image/GIF overlay</source>
+        <translation>Ajouter une incrustation image/GIF</translation>
+    </message>
+    <message>
+        <source>Remove overlays</source>
+        <translation>Supprimer les incrustations</translation>
+    </message>
+    <message>
+        <source>Choose image or GIF overlay</source>
+        <translation>Choisir une image ou un GIF à incruster</translation>
+    </message>
+    <message>
+        <source>Image files (*.png *.jpg *.jpeg *.webp *.gif);;All files (*)</source>
+        <translation>Images (*.png *.jpg *.jpeg *.webp *.gif);;Tous les fichiers (*)</translation>
+    </message>
+    <message>
+        <source>Overlay X</source>
+        <translation>Incrustation X</translation>
+    </message>
+    <message>
+        <source>Overlay Y</source>
+        <translation>Incrustation Y</translation>
+    </message>
+    <message>
+        <source>Overlay width</source>
+        <translation>Largeur de l’incrustation</translation>
     </message>
     <message>
         <source>Subtitle editor</source>
