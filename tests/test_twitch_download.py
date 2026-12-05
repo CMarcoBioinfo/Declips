@@ -90,7 +90,9 @@ class TwitchDownloadServiceTests(unittest.TestCase):
 
     def test_download_reports_progress_and_returns_completed_path(self):
         progress = []
-        with tempfile.TemporaryDirectory() as destination:
+        with tempfile.TemporaryDirectory() as destination, patch(
+            "app.services.twitch_download.executable_path", return_value="/bundle/bin/ffmpeg.exe"
+        ):
             result = download_vod(
                 {"id": "123", "title": "Test VOD"}, destination,
                 progress_hook=progress.append,
@@ -99,6 +101,7 @@ class TwitchDownloadServiceTests(unittest.TestCase):
         self.assertEqual(len(progress), 2)
         options = FakeYoutubeDL.instances[-1].options
         self.assertIn("[%(id)s]", options["outtmpl"])
+        self.assertEqual(options["ffmpeg_location"], "/bundle/bin/ffmpeg.exe")
         self.assertTrue(FakeYoutubeDL.instances[-1].download)
 
     def test_download_rejects_invalid_vod_id(self):

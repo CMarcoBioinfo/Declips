@@ -6,6 +6,8 @@ from urllib.parse import urlparse
 
 from PySide6.QtCore import QThread, Signal
 
+from app.utils.runtime_paths import executable_path
+
 _CHANNEL_PATTERN = re.compile(r"^[A-Za-z0-9_]{1,25}$")
 _VIDEO_ID_PATTERN = re.compile(r"^(?:v)?[0-9]+$")
 
@@ -94,6 +96,9 @@ def download_vod(vod, destination, progress_hook=None, cancelled=None):
         "outtmpl": str(folder / "%(title)s [%(id)s].%(ext)s"),
         "progress_hooks": [report_progress], "postprocessor_hooks": [after_move],
     }
+    ffmpeg = executable_path("ffmpeg")
+    if ffmpeg:
+        options["ffmpeg_location"] = ffmpeg
     with yt_dlp.YoutubeDL(options) as downloader:
         info = downloader.extract_info(
             f"https://www.twitch.tv/videos/{video_id}", download=True
