@@ -188,6 +188,7 @@ class VideoTimelineTests(unittest.TestCase):
         self.assertEqual(self.timeline.duration, 0)
         self.assertFalse(self.timeline.timeline_slider.isEnabled())
 
+
     def test_language_and_playback_preferences_are_restored_for_new_window(self):
         settings = QSettings()
         old_language = settings.value("ui/language")

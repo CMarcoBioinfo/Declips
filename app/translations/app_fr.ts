@@ -108,6 +108,14 @@
         <translation>Ces fichiers existent déjà : %1</translation>
     </message>
     <message>
+        <source>Replace existing files?</source>
+        <translation>Remplacer les fichiers existants ?</translation>
+    </message>
+    <message>
+        <source>These files already exist and will be replaced: %1</source>
+        <translation>Ces fichiers existent déjà et seront remplacés : %1</translation>
+    </message>
+    <message>
         <source>Filenames must be unique.</source>
         <translation>Les noms de fichiers doivent être uniques.</translation>
     </message>
@@ -341,6 +349,38 @@
     <message>
         <source>Resolution:</source>
         <translation>Résolution :</translation>
+    </message>
+    <message>
+        <source>Undo</source>
+        <translation>Annuler</translation>
+    </message>
+    <message>
+        <source>Redo</source>
+        <translation>Rétablir</translation>
+    </message>
+    <message>
+        <source>Add clip</source>
+        <translation>Ajouter un clip</translation>
+    </message>
+    <message>
+        <source>Remove clip</source>
+        <translation>Supprimer le clip</translation>
+    </message>
+    <message>
+        <source>Edit clip boundaries</source>
+        <translation>Modifier les limites du clip</translation>
+    </message>
+    <message>
+        <source>Edit subtitles and settings</source>
+        <translation>Modifier les sous-titres et les réglages</translation>
+    </message>
+    <message>
+        <source>Edit clip</source>
+        <translation>Modifier le clip</translation>
+    </message>
+    <message>
+        <source>Transcribe subtitles</source>
+        <translation>Transcrire les sous-titres</translation>
     </message>
     <message>
         <source>Open project</source>
@@ -722,6 +762,26 @@
         <translation>Taille</translation>
     </message>
     <message>
+        <source>Color</source>
+        <translation>Couleur</translation>
+    </message>
+    <message>
+        <source>Global subtitle style</source>
+        <translation>Style général des sous-titres</translation>
+    </message>
+    <message>
+        <source>Font for subtitles</source>
+        <translation>Police des sous-titres</translation>
+    </message>
+    <message>
+        <source>Subtitle color</source>
+        <translation>Couleur des sous-titres</translation>
+    </message>
+    <message>
+        <source>Choose subtitle color</source>
+        <translation>Choisir la couleur du sous-titre</translation>
+    </message>
+    <message>
         <source>Clip preview</source>
         <translation>Aperçu du clip</translation>
     </message>
@@ -1020,6 +1080,22 @@
     <message>
         <source>Remove selected</source>
         <translation>Supprimer la sélection</translation>
+    </message>
+    <message>
+        <source>Move up</source>
+        <translation>Monter</translation>
+    </message>
+    <message>
+        <source>Move down</source>
+        <translation>Descendre</translation>
+    </message>
+    <message>
+        <source>Move this row above the other overlapping subtitles.</source>
+        <translation>Placer cette ligne devant les autres sous-titres superposés.</translation>
+    </message>
+    <message>
+        <source>Move this row below the other overlapping subtitles.</source>
+        <translation>Placer cette ligne derrière les autres sous-titres superposés.</translation>
     </message>
     <message>
         <source>Save subtitles</source>

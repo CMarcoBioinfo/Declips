@@ -18,6 +18,7 @@ class ClipPreview(QWidget):
         self.active_clip = None
         self.pending_clip = None
         self.waiting_for_seek = False
+        self._preview_active_overlays = None
         self.title_text = "Clip preview"
         self.play_text = "Play / pause"
         self.stop_text = "Stop preview"
@@ -94,7 +95,10 @@ class ClipPreview(QWidget):
         self.video_widget.camera_region = clip.camera_region
         self.video_widget.gameplay_region = clip.gameplay_region
         self.video_widget.subtitle_font_family = clip.subtitle_font_family
+        self.video_widget.set_layer_order(clip.layer_order)
+        self.video_widget.set_overlay_preview_time(0)
         self.video_widget.set_overlay_images(clip.overlays)
+        self._preview_active_overlays = None
         expected_source = QUrl.fromLocalFile(self.video_path)
         if self.player.source() != expected_source:
             self.pending_clip = clip
@@ -146,14 +150,35 @@ class ClipPreview(QWidget):
         clip = self.active_clip
         if clip is not None:
             relative = position - clip.start_ms
-            current = [item for item in clip.subtitles
-                       if item.start_ms <= relative < item.end_ms]
-            self.video_widget.set_subtitle_overlays(current)
-            active_overlays = tuple(
-                overlay for overlay in clip.overlays
-                if (overlay.start_ms is None or overlay.start_ms <= relative < overlay.end_ms)
+            active_subtitles = [
+                (index, item) for index, item in enumerate(clip.subtitles)
+                if item.start_ms <= relative < item.end_ms
+            ]
+            subtitle_indices = {
+                source: index for index, (source, _item) in enumerate(active_subtitles)
+            }
+            active_overlays = [
+                (index, item) for index, item in enumerate(clip.overlays)
+                if item.start_ms is None or item.start_ms <= relative < item.end_ms
+            ]
+            overlay_indices = {
+                source: index for index, (source, _item) in enumerate(active_overlays)
+            }
+            layer_order = tuple(
+                (kind, subtitle_indices[source] if kind == "subtitle" else overlay_indices[source])
+                for kind, source in clip.layer_order
+                if (kind == "subtitle" and source in subtitle_indices)
+                or (kind == "overlay" and source in overlay_indices)
             )
-            self.video_widget.set_overlay_images(active_overlays)
+            self.video_widget.set_layer_order(layer_order)
+            self.video_widget.set_subtitle_overlays(
+                tuple(item for _source, item in active_subtitles)
+            )
+            overlays = tuple(item for _source, item in active_overlays)
+            if overlays != self._preview_active_overlays:
+                self._preview_active_overlays = overlays
+                self.video_widget.set_overlay_images(overlays)
+            self.video_widget.set_overlay_preview_time(relative)
             if position >= clip.end_ms:
                 self.player.pause()
                 self.player.setPosition(clip.end_ms)

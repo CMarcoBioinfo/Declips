@@ -2,11 +2,14 @@
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
 import textwrap
 from pathlib import Path
+
+from PySide6.QtGui import QColor
 
 from app.utils.runtime_paths import executable_path
 
@@ -51,8 +54,8 @@ def validate_output_names(names, video_format="mp4_h264"):
     return tuple(result)
 
 
-def unique_output_name(directory, name, reserved=()):
-    """Propose un nom disponible en conservant les fichiers déjà présents."""
+def unique_output_name(directory, name, reserved=(), check_files=True):
+    """Propose un nom unique, éventuellement en ignorant les fichiers présents."""
     directory = Path(directory)
     reserved_names = {item.casefold() for item in reserved}
     path = Path(name)
@@ -65,7 +68,7 @@ def unique_output_name(directory, name, reserved=()):
         index = 1
         make_name = lambda number: f"{path.stem}_{number}{path.suffix}"
     candidate = directory / name
-    while candidate.exists() or candidate.name.casefold() in reserved_names:
+    while (check_files and candidate.exists()) or candidate.name.casefold() in reserved_names:
         index += 1
         candidate = directory / make_name(index)
     return candidate.name
@@ -113,7 +116,7 @@ def _write_clip_subtitles(clip, subtitles, filename, relative=True):
 
 
 def _write_clip_ass(clip, subtitles, filename, relative=True, resolution=(1080, 1920), composition=None,
-                    font_family=None):
+                    font_family=None, layer_order=None):
     """Écrit les sous-titres en ASS avec une ancre identique à l'aperçu."""
     prepared = []
     for subtitle in subtitles:
@@ -156,13 +159,23 @@ def _write_clip_ass(clip, subtitles, filename, relative=True, resolution=(1080, 
             alignment_value = alignment.get(position, 2)
             margin_l, margin_v = 40, 40
         item_font = (subtitle.font_family or font_family).replace("\\", "").replace(",", "")
+        color = QColor(subtitle.color or "#FFFFFF")
+        if not color.isValid():
+            color = QColor("#FFFFFF")
+        red, green, blue = color.red(), color.green(), color.blue()
+        ass_color = f"&H00{blue:02X}{green:02X}{red:02X}"
         lines.append(
-            f"Style: Subtitle{index},{item_font},{size},&H00FFFFFF,&H000000FF,"
+            f"Style: Subtitle{index},{item_font},{size},{ass_color},&H000000FF,"
             f"&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,0,"
             f"{alignment_value},{margin_l},40,{margin_v},1"
         )
     lines.extend(("", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"))
+    ordered_layers = tuple(layer_order or clip.layer_order)
+    subtitle_positions = {source_index: position for position, (kind, source_index)
+                          in enumerate(ordered_layers) if kind == "subtitle"}
     for index, (start, end, subtitle) in enumerate(prepared):
+        source_index = next((source for source, original in enumerate(subtitles)
+                             if original is subtitle), index)
         text = subtitle.text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}").replace("\r\n", "\n").replace("\n", "\\N")
         text = "\\N".join(
             "\\N".join(textwrap.wrap(line, width=42, break_long_words=True))
@@ -172,12 +185,14 @@ def _write_clip_ass(clip, subtitles, filename, relative=True, resolution=(1080, 
             x = round(width * subtitle.position_x)
             y = round(height * subtitle.position_y)
             text = f"{{\\an5\\pos({x},{y})}}" + text
-        lines.append(f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Subtitle{index},,0,0,0,,{text}")
+        # ASS draws higher layers in front; for rows ordered front-to-back, keep earlier rows higher.
+        ass_layer = max(0, len(ordered_layers) - subtitle_positions.get(source_index, index) - 1)
+        lines.append(f"Dialogue: {ass_layer},{ass_time(start)},{ass_time(end)},Subtitle{index},,0,0,0,,{text}")
     Path(filename).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def _build_export_command(ffmpeg, source, clip, temporary, video_format="mp4_h264", quality="1080p",
-                          orientation="portrait", composition=None):
+                          orientation="portrait", composition=None, layered=False):
     """Construit la commande FFmpeg selon format, qualité et orientation."""
     if video_format not in EXPORT_FORMATS:
         raise ValueError("Format d’export non pris en charge.")
@@ -241,12 +256,10 @@ def _build_export_command(ffmpeg, source, clip, temporary, video_format="mp4_h26
         filter_graph = (
             f"[0:v]split=2[camera_src][game_src];"
             f"[camera_src]crop=iw*{cw:.6f}:ih*{ch:.6f}:iw*{cx:.6f}:ih*{cy:.6f},"
-            f"scale={width}:{height // 2}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height // 2}:(ow-iw)/2:(oh-ih)/2[camera];"
+            f"scale={width}:{output_height // 2}:flags=bicubic[camera];"
             f"[game_src]crop=iw*{gw:.6f}:ih*{gh:.6f}:iw*{gx:.6f}:ih*{gy:.6f},"
-            f"scale={width}:{height // 2}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height // 2}:(ow-iw)/2:(oh-ih)/2[game];"
-            f"[camera][game]vstack=inputs=2,pad={width}:{output_height}:0:0,setsar=1[vout]"
+            f"scale={width}:{output_height // 2}:flags=bicubic[game];"
+            f"[camera][game]vstack=inputs=2,setsar=1[vout]"
         )
     if getattr(clip, "dual_region", False) and not getattr(clip, "video_views", ()):
         width, height = width, output_height
@@ -263,8 +276,7 @@ def _build_export_command(ffmpeg, source, clip, temporary, video_format="mp4_h26
             branches.append(
                 f"[source_{index}]crop=iw*{view.source_width:.6f}:ih*{view.source_height:.6f}:"
                 f"iw*{view.source_x:.6f}:ih*{view.source_y:.6f},"
-                f"scale={target_width}:{target_height}:force_original_aspect_ratio=decrease,"
-                f"pad={target_width}:{target_height}:(ow-iw)/2:(oh-ih)/2,setsar=1[{label}]"
+                f"scale={target_width}:{target_height}:flags=bicubic,setsar=1[{label}]"
             )
         layers = [f"color=c=black:s={width}x{output_height}[views_bg]"]
         current = "views_bg"
@@ -278,24 +290,48 @@ def _build_export_command(ffmpeg, source, clip, temporary, video_format="mp4_h26
         width, height = width, output_height
     overlays = tuple(getattr(clip, "overlays", ()))
     overlay_inputs = []
+    layer_order = tuple(getattr(clip, "layer_order", ()))
     if overlays:
-        filter_graph = filter_graph.replace("[vout]", "[video_base]")
-        for index, overlay in enumerate(overlays):
-            overlay_inputs.extend(("-stream_loop", "-1", "-i", overlay.path))
-            source_label = "video_base" if index == 0 else f"video_{index - 1}"
-            output_label = "vout" if index == len(overlays) - 1 else f"video_{index}"
-            if overlay.start_ms is None:
-                start_seconds = end_seconds = None
-                enable = ""
-            else:
-                start_seconds = overlay.start_ms / 1000
-                end_seconds = overlay.end_ms / 1000
-                enable = f":enable='between(t,{start_seconds:.3f},{end_seconds:.3f})'"
-            filter_graph += (
-                f";[{index + 1}:v]setpts=PTS-STARTPTS,scale=w={width}*{overlay.width:.6f}:h=-1[overlay_{index}];"
-                f"[{source_label}][overlay_{index}]overlay="
-                f"x=W*{overlay.x:.6f}-w/2:y=H*{overlay.y:.6f}-h/2:shortest=1{enable}[{output_label}]"
-            )
+        if layered:
+            filter_graph = filter_graph.replace("[vout]", "[layer_base]")
+            overlay_inputs = [value for overlay in overlays
+                              for value in ("-stream_loop", "-1", "-i", overlay.path)]
+            for layer_index, (kind, item_index) in enumerate(reversed(layer_order)):
+                previous = "layer_base" if layer_index == 0 else f"layer_{layer_index - 1}"
+                original_index = len(layer_order) - layer_index - 1
+                output_label = f"layer_{layer_index}"
+                if kind == "subtitle":
+                    # Export replaces this placeholder with a subtitles filter at this
+                    # exact depth, so row order works whether text is front or back.
+                    filter_graph += f";[{previous}]null[{output_label}]"
+                elif kind == "overlay":
+                    overlay = overlays[item_index]
+                    if overlay.start_ms is None:
+                        enable = ""
+                    else:
+                        enable = f":enable='between(t,{overlay.start_ms / 1000:.3f},{overlay.end_ms / 1000:.3f})'"
+                    filter_graph += (
+                        f";[{item_index + 1}:v]setpts=PTS-STARTPTS,scale=w={width}*{overlay.width:.6f}:h=-1[overlay_{original_index}];"
+                        f"[{previous}][overlay_{original_index}]overlay=x=W*{overlay.x:.6f}-w/2:"
+                        f"y=H*{overlay.y:.6f}-h/2:shortest=1{enable}[{output_label}]"
+                    )
+            current = f"layer_{len(layer_order) - 1}"
+            filter_graph += f";[{current}]null[vout]"
+        else:
+            filter_graph = filter_graph.replace("[vout]", "[video_base]")
+            for index, overlay in enumerate(overlays):
+                overlay_inputs.extend(("-stream_loop", "-1", "-i", overlay.path))
+                source_label = "video_base" if index == 0 else f"video_{index - 1}"
+                output_label = "vout" if index == len(overlays) - 1 else f"video_{index}"
+                if overlay.start_ms is None:
+                    enable = ""
+                else:
+                    enable = f":enable='between(t,{overlay.start_ms / 1000:.3f},{overlay.end_ms / 1000:.3f})'"
+                filter_graph += (
+                    f";[{index + 1}:v]setpts=PTS-STARTPTS,scale=w={width}*{overlay.width:.6f}:h=-1[overlay_{index}];"
+                    f"[{source_label}][overlay_{index}]overlay="
+                    f"x=W*{overlay.x:.6f}-w/2:y=H*{overlay.y:.6f}-h/2:shortest=1{enable}[{output_label}]"
+                )
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
         "-ss", f"{clip.start_ms / 1000:.3f}", "-i", str(source),
         *overlay_inputs,
@@ -317,7 +353,8 @@ def _build_export_command(ffmpeg, source, clip, temporary, video_format="mp4_h26
 
 
 def export_clip(source, clip, destination, progress_callback=None, cancel_event=None, subtitles=(),
-                video_format="mp4_h264", quality="1080p", orientation="portrait", composition=None):
+                video_format="mp4_h264", quality="1080p", orientation="portrait", composition=None,
+                overwrite=False):
     """Encode un clip selon le format, le profil et l’orientation choisis."""
     ffmpeg = ffmpeg_path()
     if not ffmpeg:
@@ -334,20 +371,27 @@ def export_clip(source, clip, destination, progress_callback=None, cancel_event=
     extension = EXPORT_FORMATS[video_format]["extension"]
     if destination.suffix.lower() != extension:
         raise ValueError(f"Le fichier de sortie doit avoir l’extension {extension}.")
+    existing_destination = None
     if destination.exists():
-        raise FileExistsError(destination)
+        if not overwrite:
+            raise FileExistsError(destination)
+        stat = destination.stat()
+        existing_destination = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f".{destination.stem}.", suffix=f".partial{extension}", dir=destination.parent)
     os.close(fd)
     temporary = Path(name)
     duration_ms = clip.end_ms - clip.start_ms
     composition = composition or getattr(clip, f"{orientation}_composition", None)
-    command = _build_export_command(ffmpeg, source, clip, temporary, video_format, quality,
-                                    orientation, composition)
-    subtitle_file = None
+    explicit_layers = tuple(getattr(clip, "layer_order", ()))
     legacy_subtitles = bool(subtitles)
     subtitle_is_relative = not legacy_subtitles
     subtitles = tuple(subtitles) or tuple(getattr(clip, "subtitles", ()))
+    layered = bool(explicit_layers and not legacy_subtitles and subtitles and getattr(clip, "overlays", ()))
+    command = _build_export_command(ffmpeg, source, clip, temporary, video_format, quality,
+                                    orientation, composition, layered=layered)
+    subtitle_file = None
+    subtitle_files = []
     if subtitles:
         subtitle_fd, subtitle_name = tempfile.mkstemp(
             prefix=f".{destination.stem}.", suffix=".ass", dir=destination.parent
@@ -366,8 +410,34 @@ def export_clip(source, clip, destination, progress_callback=None, cancel_event=
         if subtitle_file.read_text(encoding="utf-8").strip():
             escaped = str(subtitle_file).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace(",", "\\,")
             filter_index = command.index("-filter_complex") + 1
-            filter_graph = command[filter_index].replace("[vout]", "[caption_input]")
-            filter_graph += f";[caption_input]subtitles=filename='{escaped}'[vout]"
+            filter_graph = command[filter_index]
+            if layered:
+                for row_index, (kind, item_index) in enumerate(clip.layer_order):
+                    if kind != "subtitle":
+                        continue
+                    layer_index = len(clip.layer_order) - row_index - 1
+                    subtitle = subtitles[item_index]
+                    subtitle_fd, subtitle_name = tempfile.mkstemp(
+                        prefix=f".{destination.stem}.layer{layer_index}.", suffix=".ass",
+                        dir=destination.parent,
+                    )
+                    os.close(subtitle_fd)
+                    layered_subtitle = Path(subtitle_name)
+                    subtitle_files.append(layered_subtitle)
+                    _write_clip_ass(clip, (subtitle,), layered_subtitle,
+                                    relative=subtitle_is_relative, resolution=subtitle_resolution,
+                                    composition=composition, font_family=clip.subtitle_font_family,
+                                    layer_order=(("subtitle", 0),))
+                    escaped_layer = str(layered_subtitle).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace(",", "\\,")
+                    original_index = len(clip.layer_order) - layer_index - 1
+                    previous = "layer_base" if layer_index == 0 else f"layer_{layer_index - 1}"
+                    filter_graph = filter_graph.replace(
+                        f";[{previous}]null[layer_{layer_index}]",
+                        f";[{previous}]subtitles=filename='{escaped_layer}'[layer_{layer_index}]",
+                    )
+            else:
+                filter_graph = filter_graph.replace("[vout]", "[caption_input]")
+                filter_graph += f";[caption_input]subtitles=filename='{escaped}'[vout]"
             command[filter_index] = filter_graph
     process = None
     try:
@@ -399,7 +469,25 @@ def export_clip(source, clip, destination, progress_callback=None, cancel_event=
             raise RuntimeError("\n".join(errors) or "FFmpeg n'a pas pu exporter ce clip.")
         if not temporary.is_file() or not temporary.stat().st_size:
             raise RuntimeError("FFmpeg n'a produit aucun fichier vidéo.")
-        os.link(temporary, destination)
+        if existing_destination is not None:
+            current_stat = destination.stat()
+            current_destination = (current_stat.st_dev, current_stat.st_ino,
+                                  current_stat.st_size, current_stat.st_mtime_ns)
+            if current_destination != existing_destination:
+                raise FileExistsError(f"La destination a changé pendant l’export : {destination}")
+            # Remplacer atomiquement l'ancien export une fois le nouvel encodage terminé.
+            os.replace(temporary, destination)
+        else:
+            # Certains volumes Windows (dont des disques réseau/FAT) refusent os.link.
+            # Créer exclusivement la sortie évite d'écraser un fichier apparu entre-temps.
+            with temporary.open("rb") as source_file:
+                destination_file = destination.open("xb")
+                try:
+                    with destination_file:
+                        shutil.copyfileobj(source_file, destination_file)
+                except Exception:
+                    destination.unlink(missing_ok=True)
+                    raise
         if progress_callback:
             progress_callback(100)
         return destination
@@ -412,13 +500,15 @@ def export_clip(source, clip, destination, progress_callback=None, cancel_event=
         temporary.unlink(missing_ok=True)
         if subtitle_file is not None:
             subtitle_file.unlink(missing_ok=True)
+        for layered_subtitle in subtitle_files:
+            layered_subtitle.unlink(missing_ok=True)
 
 
 class VideoExportWorker(threading.Thread):
     """Exporte plusieurs clips en séquence, avec progression et annulation."""
 
     def __init__(self, source, clips, output_directory, filenames, progress_callback, subtitles=(),
-                 video_format="mp4_h264", quality="1080p", orientation="portrait"):
+                 video_format="mp4_h264", quality="1080p", orientation="portrait", overwrite=()):
         super().__init__(daemon=True)
         self.source = source
         self.clips = tuple(clips)
@@ -429,6 +519,9 @@ class VideoExportWorker(threading.Thread):
             raise ValueError("Orientation d’export non prise en charge.")
         self.video_format, self.quality, self.orientation = video_format, quality, orientation
         self.filenames = validate_output_names(filenames, video_format)
+        self.overwrite = frozenset(overwrite)
+        if not self.overwrite.issubset(self.filenames):
+            raise ValueError("Les fichiers à remplacer doivent faire partie des sorties sélectionnées.")
         self.subtitles = tuple(subtitles)
         if len(self.clips) != len(self.filenames):
             raise ValueError("Il faut un nom de fichier pour chaque clip.")
@@ -453,7 +546,7 @@ class VideoExportWorker(threading.Thread):
                 path = self.output_directory / filename
                 self.exported.append(export_clip(self.source, clip, path, report, self.cancel_event,
                                                  self.subtitles, self.video_format, self.quality,
-                                                 self.orientation))
+                                                 self.orientation, overwrite=filename in self.overwrite))
             self.cancelled = self.cancelled or self.cancel_event.is_set()
         except InterruptedError:
             self.cancelled = True

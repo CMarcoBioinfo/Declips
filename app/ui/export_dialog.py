@@ -292,6 +292,10 @@ class ExportDialog(QDialog):
         self.preview_widget.camera_region = clip.camera_region
         self.preview_widget.gameplay_region = clip.gameplay_region
         self.preview_widget.subtitle_font_family = clip.subtitle_font_family
+        self.preview_widget.set_overlay_preview_time(
+            self.preview_player.position() - clip.start_ms
+        )
+        self.preview_widget.set_layer_order(clip.layer_order)
         self.preview_widget.set_overlay_images(clip.overlays)
 
     def _toggle_preview(self):
@@ -330,9 +334,29 @@ class ExportDialog(QDialog):
             return
         self.preview_timeline.set_position(position - clip.start_ms)
         self._update_preview_timeline_seek_controls()
-        subtitles = [item for item in clip.subtitles
-                     if item.start_ms <= position - clip.start_ms < item.end_ms]
+        relative = position - clip.start_ms
+        active_subtitles = [(index, item) for index, item in enumerate(clip.subtitles)
+                            if item.start_ms <= relative < item.end_ms]
+        subtitles = tuple(item for _index, item in active_subtitles)
+        subtitle_indices = {source: index for index, (source, _item)
+                            in enumerate(active_subtitles)}
+        active_overlays = [(index, item) for index, item in enumerate(clip.overlays)
+                           if item.start_ms is None or item.start_ms <= relative < item.end_ms]
+        overlay_indices = {source: index for index, (source, _item)
+                           in enumerate(active_overlays)}
+        layer_order = tuple(
+            (kind, subtitle_indices[source] if kind == "subtitle" else overlay_indices[source])
+            for kind, source in clip.layer_order
+            if (kind == "subtitle" and source in subtitle_indices)
+            or (kind == "overlay" and source in overlay_indices)
+        )
+        self.preview_widget.set_layer_order(layer_order)
         self.preview_widget.set_subtitle_overlays(subtitles)
+        overlays = tuple(item for _index, item in active_overlays)
+        if overlays != getattr(self, "_preview_active_overlays", None):
+            self._preview_active_overlays = overlays
+            self.preview_widget.set_overlay_images(overlays)
+        self.preview_widget.set_overlay_preview_time(relative)
 
     def _preview_duration_changed(self, duration):
         if duration and self.clips:
@@ -373,7 +397,7 @@ class ExportDialog(QDialog):
             else:
                 path = Path(current)
                 requested = f"{path.stem}{extension}"
-            name = unique_output_name(folder, requested, reserved)
+            name = unique_output_name(folder, requested, reserved, check_files=False)
             suggested.append(name)
             reserved.append(name)
             if not previous or current == default_name:
@@ -403,15 +427,27 @@ class ExportDialog(QDialog):
             reserved = []
             available_names = []
             for name in names:
-                available = unique_output_name(folder, name, reserved)
+                available = unique_output_name(folder, name, reserved, check_files=False)
                 available_names.append(available)
                 reserved.append(available)
             names = validate_output_names(available_names, video_format)
             for index, name in zip(selected, names):
                 self.name_edits[index].setText(name)
+            existing_names = tuple(name for name in names if (folder / name).exists())
+            if existing_names:
+                files = "\n".join(existing_names)
+                answer = QMessageBox.question(
+                    self, self.tr("Replace existing files?"),
+                    self.tr("These files already exist and will be replaced: %1").replace("%1", files),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
             self.worker = VideoExportWorker(self.source, clips, folder, names,
                                             self.progressChanged.emit, self.subtitles,
-                                            video_format, quality, self.orientation)
+                                            video_format, quality, self.orientation,
+                                            overwrite=existing_names)
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, self.tr("Cannot export clips"), str(error))
             return

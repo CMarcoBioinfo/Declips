@@ -1,14 +1,20 @@
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QTranslator, Qt
+from PySide6.QtGui import QAction, QKeySequence, QUndoCommand, QUndoStack
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
+    QAbstractSpinBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
+    QStyle,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -26,6 +32,24 @@ from app.ui.clip_list import ClipList
 from app.ui.clip_preview import ClipPreview
 from app.ui.video_player import VideoPlayer
 from app.utils.runtime_paths import resource_path
+
+
+class _ClipStateCommand(QUndoCommand):
+    """Commande annulable qui restaure un état complet de la liste des clips."""
+
+    def __init__(self, window, before, after, text, before_selection, after_selection):
+        super().__init__(text)
+        self.window = window
+        self.before = tuple(before)
+        self.after = tuple(after)
+        self.before_selection = before_selection
+        self.after_selection = after_selection
+
+    def undo(self):
+        self.window._set_clips(self.before, self.before_selection)
+
+    def redo(self):
+        self.window._set_clips(self.after, self.after_selection)
 
 
 class MainWindow(QWidget):
@@ -69,6 +93,30 @@ class MainWindow(QWidget):
         self.clip_preview = ClipPreview(self)
         self.clips = []
         self.editing_clip = None
+        self.undo_stack = QUndoStack(self)
+        self.undo_action = QAction(self.tr("Undo"), self)
+        self.undo_action.setShortcut(QKeySequence.StandardKey.Undo)
+        self.undo_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.undo_action.triggered.connect(self._undo_focused_action)
+        self.redo_action = QAction(self.tr("Redo"), self)
+        self.redo_action.setShortcuts((QKeySequence.StandardKey.Redo, QKeySequence("Ctrl+Y")))
+        self.redo_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.redo_action.triggered.connect(self._redo_focused_action)
+        self.addAction(self.undo_action)
+        self.addAction(self.redo_action)
+        self.undo_button = QToolButton(self)
+        self.undo_button.setObjectName("undoButton")
+        self.undo_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowBack))
+        self.undo_button.setAutoRaise(True)
+        self.redo_button = QToolButton(self)
+        self.redo_button.setObjectName("redoButton")
+        self.redo_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowForward))
+        self.redo_button.setAutoRaise(True)
+        self.undo_button.clicked.connect(lambda: self.undo_action.trigger())
+        self.redo_button.clicked.connect(lambda: self.redo_action.trigger())
+        self.undo_stack.canUndoChanged.connect(self._update_undo_actions)
+        self.undo_stack.canRedoChanged.connect(self._update_undo_actions)
+        QApplication.instance().focusChanged.connect(self._update_undo_actions)
 
         layout = QVBoxLayout()
         identity_row = QHBoxLayout()
@@ -77,6 +125,8 @@ class MainWindow(QWidget):
         identity_row.addWidget(self.brand_label)
         identity_row.addWidget(self.welcome_label)
         identity_row.addStretch(1)
+        identity_row.addWidget(self.undo_button)
+        identity_row.addWidget(self.redo_button)
         identity_row.addWidget(self.language_button)
         layout.addLayout(identity_row)
 
@@ -118,6 +168,7 @@ class MainWindow(QWidget):
         self.clip_list.set_video_available(False)
         self._restore_preferences()
         self.update_texts()
+        self._update_undo_actions()
 
     def _restore_preferences(self):
         """Restaure les réglages généraux conservés par QSettings."""
@@ -156,6 +207,13 @@ class MainWindow(QWidget):
         self.twitch_download_button.setText(self.tr("Download Twitch VOD"))
         self.open_project_button.setText(self.tr("Open project"))
         self.save_project_button.setText(self.tr("Save project"))
+        self.undo_action.setText(self.tr("Undo"))
+        self.redo_action.setText(self.tr("Redo"))
+        self.undo_button.setToolTip(self.undo_action.text())
+        self.undo_button.setAccessibleName(self.undo_action.text())
+        self.redo_button.setToolTip(self.redo_action.text())
+        self.redo_button.setAccessibleName(self.redo_action.text())
+        self._update_undo_actions()
         self.save_project_button.setEnabled(bool(self.video_path))
         self.export_button.setText(self.tr("Export clips"))
         self.export_button.setEnabled(bool(self.video_path and self.clips))
@@ -257,6 +315,7 @@ class MainWindow(QWidget):
 
     def _load_video(self, file_path):
         """Charge une vidéo locale (sélectionnée ou téléchargée) dans le projet."""
+        self.undo_stack.clear()
         self.video_path = str(file_path)
         self.clips.clear()
         self.editing_clip = None
@@ -315,6 +374,7 @@ class MainWindow(QWidget):
             QMessageBox.critical(self, self.tr("Could not open project"), str(error))
             return
 
+        self.undo_stack.clear()
         self.video_path = project.source
         self.clips = list(project.clips)
         self.editing_clip = None
@@ -362,7 +422,8 @@ class MainWindow(QWidget):
                            clip.subtitle_font_size, clip.subtitle_position,
                            clip.portrait_composition, clip.landscape_composition,
                            clip.subtitle_x, clip.subtitle_y, clip.subtitle_font_family,
-                           clip.overlays, clip.dual_region, clip.camera_region, clip.gameplay_region, clip.video_views)
+                           clip.overlays, clip.dual_region, clip.camera_region, clip.gameplay_region, clip.video_views,
+                           clip.layer_order)
         orientation = dialog.orientation_combo.currentData()
         self.settings.setValue("subtitles/export_orientation", orientation)
         return updated, orientation
@@ -371,7 +432,7 @@ class MainWindow(QWidget):
         """Conserve les modifications du dialogue d’export dans le projet."""
         if original not in self.clips:
             return
-        self._replace_clip(original, updated)
+        self._replace_clip(original, updated, self.tr("Edit clip"))
 
     def edit_subtitles(self, clip=None, initial_tab=0):
         """Ouvre l'éditeur du clip sur l'onglet demandé."""
@@ -394,8 +455,9 @@ class MainWindow(QWidget):
                             clip.subtitle_font_size, clip.subtitle_position,
                             clip.portrait_composition, clip.landscape_composition,
                             clip.subtitle_x, clip.subtitle_y, clip.subtitle_font_family,
-                            clip.overlays, clip.dual_region, clip.camera_region, clip.gameplay_region, clip.video_views))
-            self._replace_clip(clip, updated)
+                            clip.overlays, clip.dual_region, clip.camera_region, clip.gameplay_region, clip.video_views,
+                            clip.layer_order))
+            self._replace_clip(clip, updated, self.tr("Edit subtitles and settings"))
 
     def edit_general(self, clip=None):
         """Ouvre directement l'onglet Général de l'éditeur du clip choisi."""
@@ -427,7 +489,7 @@ class MainWindow(QWidget):
                        clip.portrait_composition, clip.landscape_composition,
                        clip.subtitle_x, clip.subtitle_y, clip.subtitle_font_family,
                        clip.overlays, clip.dual_region, clip.camera_region, clip.gameplay_region, clip.video_views)
-        self._replace_clip(clip, updated)
+        self._replace_clip(clip, updated, self.tr("Transcribe subtitles"))
         self.edit_subtitles(updated)
 
     def _transcription_failed(self, error):
@@ -448,11 +510,100 @@ class MainWindow(QWidget):
         item = self.clip_list.items.currentItem()
         return item.data(Qt.ItemDataRole.UserRole) if item else None
 
-    def _replace_clip(self, old_clip, new_clip):
+    def _update_undo_actions(self, *_args):
+        """Synchronise les boutons avec la disponibilité des commandes."""
+        editing_boundaries = self.editing_clip is not None
+        editor = self._focused_text_editor()
+        can_undo = (self.undo_stack.canUndo() or
+                    (editor is not None and self._text_editor_has_undo(editor))) and not editing_boundaries
+        can_redo = (self.undo_stack.canRedo() or
+                    (editor is not None and self._text_editor_has_redo(editor))) and not editing_boundaries
+        self.undo_action.setEnabled(can_undo)
+        self.redo_action.setEnabled(can_redo)
+        self.undo_button.setEnabled(can_undo)
+        self.redo_button.setEnabled(can_redo)
+        self.undo_action.setText(self.tr("Undo") if not can_undo else
+                                 f'{self.tr("Undo")} {self.undo_stack.undoText()}')
+        self.redo_action.setText(self.tr("Redo") if not can_redo else
+                                 f'{self.tr("Redo")} {self.undo_stack.redoText()}')
+        self.undo_button.setToolTip(self.undo_action.text())
+        self.redo_button.setToolTip(self.redo_action.text())
+
+    def _selection_index(self):
+        clip = self._selected_clip()
+        return self.clips.index(clip) if clip in self.clips else -1
+
+    def _focused_text_editor(self):
+        focused = QApplication.focusWidget()
+        if focused is not None and focused.window() is not self.window():
+            return None
+        if isinstance(focused, QAbstractSpinBox):
+            return focused.lineEdit()
+        if isinstance(focused, (QLineEdit, QPlainTextEdit)):
+            return focused
+        return None
+
+    @staticmethod
+    def _text_editor_has_undo(editor):
+        return (editor.document().isUndoAvailable()
+                if isinstance(editor, QPlainTextEdit) else editor.isUndoAvailable())
+
+    @staticmethod
+    def _text_editor_has_redo(editor):
+        return (editor.document().isRedoAvailable()
+                if isinstance(editor, QPlainTextEdit) else editor.isRedoAvailable())
+
+    def _undo_focused_action(self):
+        editor = self._focused_text_editor()
+        if editor is not None and self._text_editor_has_undo(editor):
+            editor.undo()
+            return
+        self.undo_stack.undo()
+
+    def _redo_focused_action(self):
+        editor = self._focused_text_editor()
+        if editor is not None and self._text_editor_has_redo(editor):
+            editor.redo()
+            return
+        self.undo_stack.redo()
+
+    def _set_clips(self, clips, selection_index=-1):
+        """Restaure les clips dans le modèle et la liste visible."""
+        clips = list(clips)
+        active_preview = self.clip_preview.active_clip
+        if active_preview is not None and active_preview not in clips:
+            self.clip_preview.stop()
+        self.clips = clips
+        self.clip_list.clear()
+        for clip in self.clips:
+            self.clip_list.add_clip(clip)
+        if 0 <= selection_index < len(self.clips):
+            self.clip_list.select_clip(self.clips[selection_index])
+        else:
+            self.clip_list.items.setCurrentRow(-1)
+        self.export_button.setEnabled(bool(self.video_path and self.clips))
+
+    def _record_clip_state(self, before, text, before_selection=-1, after_selection=None):
+        """Enregistre un nouvel état uniquement s'il diffère de l'actuel."""
+        after = tuple(self.clips)
+        if tuple(before) == after:
+            return
+        if after_selection is None:
+            selected = self._selected_clip()
+            after_selection = self.clips.index(selected) if selected in self.clips else -1
+        self.undo_stack.push(_ClipStateCommand(
+            self, before, after, text, before_selection, after_selection
+        ))
+
+    def _replace_clip(self, old_clip, new_clip, command_text=None):
         if old_clip not in self.clips:
             return
+        before = tuple(self.clips)
+        before_selection = self._selection_index()
         self.clips[self.clips.index(old_clip)] = new_clip
         self.clip_list.replace_clip(old_clip, new_clip)
+        if command_text:
+            self._record_clip_state(before, command_text, before_selection)
 
     def format_duration(self, seconds):
         """Convertit une durée en secondes au format heures:minutes:secondes."""
@@ -484,10 +635,13 @@ class MainWindow(QWidget):
             return
         if not 0 <= start_ms < end_ms <= timeline.duration:
             return
+        before = tuple(self.clips)
+        before_selection = self._selection_index()
         clip = Clip(start_ms, end_ms, len(self.clips) + 1)
         self.clips.append(clip)
         self.clip_list.add_clip(clip)
         self.export_button.setEnabled(True)
+        self._record_clip_state(before, self.tr("Add clip"), before_selection)
         timeline.reset_markers()
 
     def edit_clip(self, clip):
@@ -496,6 +650,7 @@ class MainWindow(QWidget):
             return
         self.editing_clip = clip
         self.clip_list.set_editing(True, True)
+        self._update_undo_actions()
         timeline = self.video_player.timeline
         timeline.set_markers(clip.start_ms, clip.end_ms)
         self.video_player.pause()
@@ -510,6 +665,8 @@ class MainWindow(QWidget):
             return
         if not 0 <= start_ms < end_ms <= timeline.duration:
             return
+        before = tuple(self.clips)
+        before_selection = self._selection_index()
         duration = end_ms - start_ms
         subtitles = tuple(
             Subtitle(item.start_ms, min(item.end_ms, duration), item.text,
@@ -527,13 +684,17 @@ class MainWindow(QWidget):
                              clip.subtitle_font_size, clip.subtitle_position,
                              clip.portrait_composition, clip.landscape_composition,
                              clip.subtitle_x, clip.subtitle_y, clip.subtitle_font_family,
-                             overlays, clip.dual_region, clip.camera_region, clip.gameplay_region, clip.video_views)
+                             overlays, clip.dual_region, clip.camera_region, clip.gameplay_region, clip.video_views,
+                             tuple(layer for layer in clip.layer_order
+                                   if layer[0] == "subtitle" or layer[1] < len(overlays)))
         index = self.clips.index(clip)
         self.clips[index] = updated_clip
         self.clip_list.replace_clip(clip, updated_clip)
+        self._record_clip_state(before, self.tr("Edit clip boundaries"), before_selection)
         self.editing_clip = None
         self.clip_list.set_editing(False)
         timeline.reset_markers()
+        self._update_undo_actions()
 
     def cancel_clip_edit(self):
         """Abandonne les bornes modifiées sans toucher au clip original."""
@@ -542,6 +703,7 @@ class MainWindow(QWidget):
         self.editing_clip = None
         self.clip_list.set_editing(False)
         self.video_player.timeline.reset_markers()
+        self._update_undo_actions()
 
     def preview_clip(self, clip):
         """Met la VOD en pause sans la déplacer et lit le clip à côté."""
@@ -553,6 +715,8 @@ class MainWindow(QWidget):
     def remove_clip(self, clip):
         """Retire de la liste le segment sélectionné."""
         if clip in self.clips:
+            before = tuple(self.clips)
+            before_selection = self._selection_index()
             if self.clip_preview.active_clip == clip:
                 self.clip_preview.stop()
             self.clips.remove(clip)
@@ -562,7 +726,8 @@ class MainWindow(QWidget):
                      item.subtitle_font_size, item.subtitle_position,
                      item.portrait_composition, item.landscape_composition,
                      item.subtitle_x, item.subtitle_y, item.subtitle_font_family,
-                     item.overlays, item.dual_region, item.camera_region, item.gameplay_region, item.video_views)
+                     item.overlays, item.dual_region, item.camera_region, item.gameplay_region, item.video_views,
+                     item.layer_order)
                 for number, item in enumerate(self.clips, start=1)
             ]
             self.clip_list.clear()
@@ -570,6 +735,7 @@ class MainWindow(QWidget):
                 self.clip_list.add_clip(item)
             self.clip_list.items.setCurrentRow(-1)
             self.export_button.setEnabled(bool(self.video_path and self.clips))
+            self._record_clip_state(before, self.tr("Remove clip"), before_selection, -1)
 
     def start_video_probe(self):
         """Lance l'analyse des métadonnées vidéo dans un fil d'arrière-plan."""

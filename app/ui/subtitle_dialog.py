@@ -4,22 +4,25 @@ import json
 import re
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, QUrl
+from PySide6.QtCore import QSettings, Signal, Qt, QUrl, QTimer, QSize
+from PySide6.QtGui import QAction, QColor, QFontDatabase, QGuiApplication, QKeySequence, QUndoCommand, QUndoStack
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
-from PySide6.QtGui import QFontDatabase, QGuiApplication
 from PySide6.QtWidgets import (
+    QApplication,
     QHeaderView,
     QDialog,
     QFileDialog,
     QCheckBox,
+    QColorDialog,
     QDialogButtonBox,
     QComboBox,
+    QAbstractSpinBox,
     QFormLayout,
     QGroupBox,
+    QLineEdit,
     QPlainTextEdit,
     QScrollArea,
     QStyledItemDelegate,
-    QSlider,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -37,7 +40,7 @@ from app.models.clip import Clip
 from app.models.subtitle import Subtitle
 from app.models.video_composition import VideoComposition
 from app.models.video_view import VideoView
-from app.ui.controls import NoWheelComboBox, NoWheelSpinBox
+from app.ui.controls import NoWheelComboBox, NoWheelSlider, NoWheelSpinBox, WheelSlider
 from app.ui.video_player import VideoDisplayWidget
 from app.ui.video_timeline import VideoTimeline
 
@@ -67,6 +70,61 @@ class _SubtitleTextEdit(QPlainTextEdit):
         super().keyPressEvent(event)
 
 
+class _SubtitleRowHeader(QHeaderView):
+    """Autorise le réordonnancement uniquement depuis les numéros de lignes."""
+
+    rowMoveRequested = Signal(int, int)
+
+    def __init__(self, parent=None):
+        super().__init__(Qt.Orientation.Vertical, parent)
+        self._pressed_row = -1
+        self._press_position = None
+        self._dragging_row = False
+        self.setSectionsClickable(True)
+
+    def mousePressEvent(self, event):
+        self._pressed_row = self.logicalIndexAt(event.position().toPoint().y())
+        self._press_position = event.position().toPoint()
+        self._dragging_row = False
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (self._pressed_row >= 0 and self._press_position is not None
+                and event.buttons() & Qt.MouseButton.LeftButton
+                and (event.position().toPoint() - self._press_position).manhattanLength()
+                >= QApplication.startDragDistance()):
+            self._dragging_row = True
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._dragging_row and event.button() == Qt.MouseButton.LeftButton:
+            target = self.logicalIndexAt(event.position().toPoint().y())
+            if target < 0 and event.position().toPoint().y() >= self.height():
+                target = self.count() - 1
+            if 0 <= target < self.count() and target != self._pressed_row:
+                self.rowMoveRequested.emit(self._pressed_row, target)
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+        self._pressed_row = -1
+        self._press_position = None
+        self._dragging_row = False
+
+
+class _SubtitleTable(QTableWidget):
+    """Tableau dont les lignes se réordonnent depuis leur en-tête numéroté."""
+
+    rowMoveRequested = Signal(int, int)
+
+    def __init__(self, parent=None):
+        super().__init__(0, 5, parent)
+        self.row_header = _SubtitleRowHeader(self)
+        self.setVerticalHeader(self.row_header)
+        self.row_header.rowMoveRequested.connect(self.rowMoveRequested)
+
+
 class _MultilineDelegate(QStyledItemDelegate):
     """Fournit un éditeur multilignes sans agrandir les lignes au repos."""
 
@@ -90,6 +148,26 @@ _COMPOSITION_PRESETS = (
     ("Landscape — blurred", "landscape", "blur", 1.0, 0.5, 0.5, 0.0),
     ("Landscape — fill frame", "landscape", "crop", 1.0, 0.5, 0.5, 0.0),
 )
+
+
+class _DialogStateCommand(QUndoCommand):
+    """Restaure un instantané complet du brouillon du dialogue."""
+
+    def __init__(self, dialog, before, after, text):
+        super().__init__(text)
+        self.dialog = dialog
+        self.before = before
+        self.after = after
+        self._first_redo = True
+
+    def undo(self):
+        self.dialog._restore_edit_state(self.before)
+
+    def redo(self):
+        if self._first_redo:
+            self._first_redo = False
+            return
+        self.dialog._restore_edit_state(self.after)
 
 
 def _format_time(milliseconds):
@@ -116,6 +194,28 @@ class SubtitleDialog(QDialog):
 
     def __init__(self, subtitles=(), parent=None, source=None, clip=None, initial_tab=0):
         super().__init__(parent)
+        self.undo_stack = QUndoStack(self)
+        self.undo_stack.setUndoLimit(500)
+        self.undo_action = QAction(self.tr("Undo"), self)
+        self.undo_action.setShortcut(QKeySequence.StandardKey.Undo)
+        self.undo_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.undo_action.triggered.connect(self._undo_focused_action)
+        self.redo_action = QAction(self.tr("Redo"), self)
+        self.redo_action.setShortcuts((QKeySequence.StandardKey.Redo, QKeySequence("Ctrl+Y")))
+        self.redo_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.redo_action.triggered.connect(self._redo_focused_action)
+        self.addAction(self.undo_action)
+        self.addAction(self.redo_action)
+        self.undo_stack.canUndoChanged.connect(self._update_dialog_undo_actions)
+        self.undo_stack.canRedoChanged.connect(self._update_dialog_undo_actions)
+        QApplication.instance().focusChanged.connect(self._update_dialog_undo_actions)
+        self._update_dialog_undo_actions()
+        self._undo_capture_timer = QTimer(self)
+        self._undo_capture_timer.setSingleShot(True)
+        self._undo_capture_timer.setInterval(180)
+        self._undo_capture_timer.timeout.connect(self._capture_edit_state)
+        self._restoring_edit_state = False
+        self._last_edit_state = None
         self.subtitles = tuple(subtitles)
         self.source = source
         self.clip = clip
@@ -126,6 +226,8 @@ class SubtitleDialog(QDialog):
             clip, "subtitle_font_family",
             self.settings.value("subtitles/font_family", "DejaVu Sans", type=str),
         )
+        saved_color = QColor(self.settings.value("subtitles/color", "#FFFFFF", type=str))
+        self.default_subtitle_color = saved_color.name().upper() if saved_color.isValid() else "#FFFFFF"
         self.transcription_worker = None
         self._overlay_image = None
         layout = QVBoxLayout(self)
@@ -147,6 +249,15 @@ class SubtitleDialog(QDialog):
         self.video_widget = VideoDisplayWidget(self.subtitles_page, minimum_size=(480, 160))
         self.general_video_widget = VideoDisplayWidget(self.general_content, minimum_size=(320, 220))
         self.source_video_widget = VideoDisplayWidget(self.general_content, minimum_size=(320, 220))
+        self.subtitle_preview_zoom = self._make_preview_zoom_controls(
+            self.video_widget, self.subtitles_page
+        )
+        self.source_preview_zoom = self._make_preview_zoom_controls(
+            self.source_video_widget, self.general_content
+        )
+        self.output_preview_zoom = self._make_preview_zoom_controls(
+            self.general_video_widget, self.general_content
+        )
         self.player = QMediaPlayer(self)
         self.audio_output = QAudioOutput(self)
         self.video_sink = QVideoSink(self)
@@ -236,12 +347,22 @@ class SubtitleDialog(QDialog):
         self.source_preview_title = QLabel(self.tr("1. Source — draw the area to keep"), self.source_preview_panel)
         self.source_preview_title.setObjectName("sourcePreviewTitle")
         source_preview_column.addWidget(self.source_preview_title)
+        source_zoom_row = QHBoxLayout()
+        source_zoom_row.addWidget(QLabel(self.tr("Preview zoom"), self.source_preview_panel))
+        source_zoom_row.addWidget(self.source_preview_zoom[0], 1)
+        source_zoom_row.addWidget(self.source_preview_zoom[1])
+        source_preview_column.addLayout(source_zoom_row)
         source_preview_column.addWidget(self.source_video_widget, 1)
         self.composition_preview_panel = QWidget(self.preview_splitter)
         composition_preview_column = QVBoxLayout(self.composition_preview_panel)
         self.composition_preview_title = QLabel(self.tr("2. Output — drag to move, corner handle to resize"), self.composition_preview_panel)
         self.composition_preview_title.setObjectName("compositionPreviewTitle")
         composition_preview_column.addWidget(self.composition_preview_title)
+        output_zoom_row = QHBoxLayout()
+        output_zoom_row.addWidget(QLabel(self.tr("Preview zoom"), self.composition_preview_panel))
+        output_zoom_row.addWidget(self.output_preview_zoom[0], 1)
+        output_zoom_row.addWidget(self.output_preview_zoom[1])
+        composition_preview_column.addLayout(output_zoom_row)
         composition_preview_column.addWidget(self.general_video_widget, 1)
         self.preview_splitter.addWidget(self.source_preview_panel)
         self.preview_splitter.addWidget(self.composition_preview_panel)
@@ -252,6 +373,9 @@ class SubtitleDialog(QDialog):
         self.general_layout.addWidget(self.zone_quality_status)
         preview_controls = QHBoxLayout()
         preview_controls.addWidget(self.preview_status, 1)
+        preview_controls.addWidget(QLabel(self.tr("Preview zoom"), self.subtitles_page))
+        preview_controls.addWidget(self.subtitle_preview_zoom[0])
+        preview_controls.addWidget(self.subtitle_preview_zoom[1])
         preview_controls.addWidget(self.preview_button)
         self.subtitles_layout.insertLayout(0, preview_controls)
         self.subtitles_layout.insertWidget(1, self.subtitle_timeline)
@@ -292,6 +416,15 @@ class SubtitleDialog(QDialog):
         font_row.addWidget(QLabel(self.tr("Font for subtitles"), self.subtitle_style_group))
         font_row.addWidget(self.font_combo, 1)
         self.subtitle_style_group_layout.addLayout(font_row)
+        self.global_color_button = QPushButton(self.subtitle_style_group)
+        self.global_color_button.clicked.connect(self._choose_global_color)
+        color_row = QHBoxLayout()
+        color_row.addWidget(QLabel(self.tr("Subtitle color"), self.subtitle_style_group))
+        color_row.addWidget(self.global_color_button, 1)
+        self.apply_global_color_button = QPushButton(self.tr("Apply to all"), self.subtitle_style_group)
+        color_row.addWidget(self.apply_global_color_button)
+        self.apply_global_color_button.clicked.connect(self.apply_color_to_all)
+        self.subtitle_style_group_layout.addLayout(color_row)
         self.subtitle_style_layout.addWidget(self.subtitle_style_group)
         self.generate_button = QPushButton(self.tr("Generate subtitles"), self.subtitles_page)
         self.generate_button.setEnabled(bool(source and clip))
@@ -361,10 +494,11 @@ class SubtitleDialog(QDialog):
             ("Output left", 0, 99, 0), ("Output top", 0, 99, 0),
             ("Output width", 1, 100, 100), ("Output height", 1, 100, 100),
         ):
-            slider = QSlider(Qt.Orientation.Horizontal, self.general_content)
+            slider = NoWheelSlider(Qt.Orientation.Horizontal, self.general_content)
             slider.setRange(low, high)
             slider.setValue(initial)
             slider.valueChanged.connect(self._view_control_changed)
+            slider.valueChanged.connect(self._schedule_edit_state_capture)
             self.view_controls.append(slider)
             value_label = QLabel(f"{initial}%", self.general_content)
             value_label.setMinimumWidth(38)
@@ -392,9 +526,10 @@ class SubtitleDialog(QDialog):
         self.overlay_remove_button.clicked.connect(self.remove_overlays)
         self._overlay_rows = {}
         self._table_update_guard = False
-        self.overlay_x_slider = QSlider(Qt.Orientation.Horizontal, self.overlay_content)
-        self.overlay_y_slider = QSlider(Qt.Orientation.Horizontal, self.overlay_content)
-        self.overlay_width_slider = QSlider(Qt.Orientation.Horizontal, self.overlay_content)
+        self.overlay_x_slider = NoWheelSlider(Qt.Orientation.Horizontal, self.overlay_content)
+        self.overlay_y_slider = NoWheelSlider(Qt.Orientation.Horizontal, self.overlay_content)
+        self.overlay_width_slider = NoWheelSlider(Qt.Orientation.Horizontal, self.overlay_content)
+        self.video_widget.overlayPositionChanged.connect(self._schedule_edit_state_capture)
         for slider, value in ((self.overlay_x_slider, 80), (self.overlay_y_slider, 12),
                               (self.overlay_width_slider, 18)):
             slider.setRange(1, 99)
@@ -421,17 +556,17 @@ class SubtitleDialog(QDialog):
         self.composition_mode.addItem(self.tr("Blurred background"), "blur")
         self.composition_mode.addItem(self.tr("Solid black background"), "solid")
         self.composition_mode.addItem(self.tr("Fill frame (crop)"), "crop")
-        self.zoom_slider = QSlider(Qt.Orientation.Horizontal, self.general_page)
+        self.zoom_slider = NoWheelSlider(Qt.Orientation.Horizontal, self.general_page)
         self.zoom_slider.setRange(100, 300)
-        self.center_x_slider = QSlider(Qt.Orientation.Horizontal, self.general_page)
+        self.center_x_slider = NoWheelSlider(Qt.Orientation.Horizontal, self.general_page)
         self.center_x_slider.setRange(0, 100)
-        self.center_y_slider = QSlider(Qt.Orientation.Horizontal, self.general_page)
+        self.center_y_slider = NoWheelSlider(Qt.Orientation.Horizontal, self.general_page)
         self.center_y_slider.setRange(0, 100)
-        self.band_slider = QSlider(Qt.Orientation.Horizontal, self.general_page)
+        self.band_slider = NoWheelSlider(Qt.Orientation.Horizontal, self.general_page)
         self.band_slider.setRange(0, 45)
-        self.subtitle_x_slider = QSlider(Qt.Orientation.Horizontal, self.subtitles_page)
+        self.subtitle_x_slider = NoWheelSlider(Qt.Orientation.Horizontal, self.subtitles_page)
         self.subtitle_x_slider.setRange(0, 100)
-        self.subtitle_y_slider = QSlider(Qt.Orientation.Horizontal, self.subtitles_page)
+        self.subtitle_y_slider = NoWheelSlider(Qt.Orientation.Horizontal, self.subtitles_page)
         self.subtitle_y_slider.setRange(0, 100)
         self._composition_controls = (
             (self.tr("Video orientation"), self.orientation_combo),
@@ -498,22 +633,38 @@ class SubtitleDialog(QDialog):
             signal.connect(self._composition_changed)
         self.video_widget.subtitlePositionChanged.connect(self._subtitle_dragged)
         self.video_widget.overlaySelected.connect(self._select_overlay_from_preview)
+        self.video_widget.subtitlePositionChanged.connect(self._schedule_edit_state_capture)
         self.video_widget.overlayPositionChanged.connect(self._overlay_dragged)
+        self.video_widget.overlayPositionChanged.connect(self._schedule_edit_state_capture)
         self.font_combo.currentTextChanged.connect(self._font_changed)
-        self.table = QTableWidget(0, 5, self.subtitles_page)
+        self.table = _SubtitleTable(self.subtitles_page)
+        self.table.setColumnCount(6)
+        reorder_tooltip = self.tr("Drag a row by its number on the left to change its order.")
+        self.table.setToolTip(reorder_tooltip)
+        self.table.verticalHeader().setToolTip(reorder_tooltip)
         self.table.setHorizontalHeaderLabels((
             self.tr("Start (HH:MM:SS.mmm)"), self.tr("End (HH:MM:SS.mmm)"),
-            self.tr("Subtitle text"), self.tr("Size"), self.tr("Font"),
+            self.tr("Subtitle text"), self.tr("Size"), self.tr("Font"), self.tr("Color"),
         ))
         header = self.table.horizontalHeader()
         header.setStretchLastSection(True)
         self.table.setColumnWidth(3, 72)
+        self.table.setColumnWidth(5, 96)
         self.table.setItemDelegateForColumn(2, _MultilineDelegate(self.table))
         self.table.itemChanged.connect(self._table_item_changed)
+        self.table.itemChanged.connect(self._schedule_edit_state_capture)
         self.table.itemChanged.connect(self._refresh_preview)
         self.table.currentCellChanged.connect(self._table_selection_changed)
+        self.table.rowMoveRequested.connect(self._move_table_row)
         self.subtitle_x_slider.valueChanged.connect(self._subtitle_position_changed)
         self.subtitle_y_slider.valueChanged.connect(self._subtitle_position_changed)
+        for slider in (self.zoom_slider, self.center_x_slider, self.center_y_slider,
+                       self.band_slider, self.subtitle_x_slider, self.subtitle_y_slider,
+                       self.overlay_x_slider, self.overlay_y_slider, self.overlay_width_slider):
+            slider.valueChanged.connect(self._schedule_edit_state_capture)
+        for control in (self.composition_mode, self.orientation_combo):
+            control.currentIndexChanged.connect(self._schedule_edit_state_capture)
+        self.font_combo.currentTextChanged.connect(self._schedule_edit_state_capture)
         self.position_preset_combo.currentIndexChanged.connect(self._position_preset_changed)
         self.editor_splitter = QSplitter(Qt.Orientation.Vertical, self.subtitles_page)
         self.editor_splitter.addWidget(self.video_widget)
@@ -535,6 +686,7 @@ class SubtitleDialog(QDialog):
         self.global_size_spin = NoWheelSpinBox(self.subtitles_page)
         self.global_size_spin.setRange(1, 96)
         self.global_size_spin.setValue(self.default_font_size)
+        self.global_size_spin.valueChanged.connect(self._schedule_edit_state_capture)
         self.apply_global_size_button = QPushButton(self.tr("Apply to all"), self.subtitles_page)
         global_size_group = QGroupBox(self.tr("Global subtitle size"), self.subtitle_style_content)
         global_size_layout = QHBoxLayout(global_size_group)
@@ -558,6 +710,7 @@ class SubtitleDialog(QDialog):
         self.subtitle_style_layout.addStretch(1)
         self.overlay_controls.addStretch(1)
         self.apply_global_font_button.clicked.connect(self.apply_font_to_all)
+        self._update_global_color_button()
         self.button_box.accepted.connect(self._accept_if_valid)
         self.button_box.rejected.connect(self.reject)
         self._composition_guard = False
@@ -566,6 +719,7 @@ class SubtitleDialog(QDialog):
         self.default_y = getattr(clip, "subtitle_y", 0.88)
         self._subtitle_custom_positions = []
         self._subtitle_positions = []
+        self._layer_rows = []
         self._overlay_rows = {}
         self._preview_active_overlays = None
         self.initial_default_x = self.default_x
@@ -593,17 +747,28 @@ class SubtitleDialog(QDialog):
         self._preview_active_overlays = None
         self._position_controls_guard = True
         initial_subtitles = self.subtitles
+        initial_overlays = tuple(getattr(clip, "overlays", ()))
         self.subtitles = ()
-        for subtitle in initial_subtitles:
-            self._append(subtitle.start_ms, subtitle.end_ms, subtitle.text,
-                         subtitle.font_size or getattr(clip, "subtitle_font_size", self.default_font_size),
-                         subtitle.position or getattr(clip, "subtitle_position", self.default_position),
-                         subtitle.position_x, subtitle.position_y, subtitle.font_family)
+        self._layer_rows = []
         self._overlay_rows = {}
-        for overlay in getattr(clip, "overlays", ()):
-            start = overlay.start_ms if overlay.start_ms is not None else 0
-            end = overlay.end_ms if overlay.end_ms is not None else (clip.duration_ms if clip else 2_000)
-            self._append_overlay_row(overlay, start, end)
+        layer_order = (getattr(clip, "layer_order", ()) if clip is not None else ())
+        if not layer_order:
+            layer_order = tuple([*(('subtitle', i) for i in range(len(initial_subtitles))),
+                                 *(('overlay', i) for i in range(len(initial_overlays)))])
+        for kind, index in layer_order:
+            if kind == "subtitle":
+                subtitle = initial_subtitles[index]
+                self.subtitles = (*self.subtitles, subtitle)
+                self._append(subtitle.start_ms, subtitle.end_ms, subtitle.text,
+                             subtitle.font_size or getattr(clip, "subtitle_font_size", self.default_font_size),
+                             subtitle.position or getattr(clip, "subtitle_position", self.default_position),
+                             subtitle.position_x, subtitle.position_y, subtitle.font_family,
+                             subtitle.color or "#FFFFFF")
+            else:
+                overlay = initial_overlays[index]
+                start = overlay.start_ms if overlay.start_ms is not None else 0
+                end = overlay.end_ms if overlay.end_ms is not None else (clip.duration_ms if clip else 2_000)
+                self._append_overlay_row(overlay, start, end)
         self._composition_guard = True
         self._position_controls_guard = True
         self.position_preset_combo.setCurrentIndex(self._nearest_position_preset(self.default_x, self.default_y))
@@ -613,6 +778,8 @@ class SubtitleDialog(QDialog):
         self._position_controls_guard = False
         self._refresh_preview()
         self._update_preview_subtitle(self.player.position())
+        self._last_edit_state = self._snapshot_edit_state()
+
         self.setWindowTitle(self.tr("Subtitle editor"))
         screen = QGuiApplication.primaryScreen()
         available = screen.availableGeometry().size() if screen is not None else QSize(1200, 900)
@@ -624,6 +791,238 @@ class SubtitleDialog(QDialog):
             self._preview_seek_pending = True
             self.player.setSource(QUrl.fromLocalFile(str(source)))
             self.player.pause()
+
+    def _make_preview_zoom_controls(self, widget, parent):
+        """Construit un curseur de zoom d'aperçu indépendant du cadrage exporté."""
+        slider = WheelSlider(Qt.Orientation.Horizontal, parent)
+        slider.setRange(100, 300)
+        slider.setSingleStep(10)
+        slider.setPageStep(25)
+        slider.setValue(100)
+        slider.setToolTip(self.tr(
+            "Zoom preview only; does not affect exported video. Drag the empty preview area "
+            "to move it; in source-area selection, use the middle mouse button."
+        ))
+        value_label = QLabel("100%", parent)
+        value_label.setMinimumWidth(42)
+
+        def update_zoom(value):
+            widget.set_preview_zoom(value / 100)
+            value_label.setText(f"{value}%")
+
+        slider.valueChanged.connect(update_zoom)
+        widget.previewZoomChanged.connect(slider.setValue)
+        return slider, value_label
+
+    def _update_dialog_undo_actions(self, *_args):
+        editor = self._focused_text_editor()
+        if hasattr(self, "undo_action"):
+            can_undo = (self.undo_stack.canUndo() or
+                        (editor is not None and self._text_editor_has_undo(editor)))
+            self.undo_action.setEnabled(can_undo)
+        if hasattr(self, "redo_action"):
+            can_redo = (self.undo_stack.canRedo() or
+                        (editor is not None and self._text_editor_has_redo(editor)))
+            self.redo_action.setEnabled(can_redo)
+
+    def _focused_text_editor(self):
+        focused = QApplication.focusWidget()
+        if focused is not None and focused.window() is not self.window():
+            return None
+        if isinstance(focused, QAbstractSpinBox):
+            return focused.lineEdit()
+        if isinstance(focused, (QLineEdit, QPlainTextEdit)):
+            return focused
+        return None
+
+    @staticmethod
+    def _text_editor_has_undo(editor):
+        return (editor.document().isUndoAvailable()
+                if isinstance(editor, QPlainTextEdit) else editor.isUndoAvailable())
+
+    @staticmethod
+    def _text_editor_has_redo(editor):
+        return (editor.document().isRedoAvailable()
+                if isinstance(editor, QPlainTextEdit) else editor.isRedoAvailable())
+
+    def _undo_focused_action(self):
+        editor = self._focused_text_editor()
+        if editor is not None and self._text_editor_has_undo(editor):
+            editor.undo()
+            return
+        self._capture_edit_state()
+        if self.undo_stack.canUndo():
+            self.undo_stack.undo()
+
+    def _redo_focused_action(self):
+        editor = self._focused_text_editor()
+        if editor is not None and self._text_editor_has_redo(editor):
+            editor.redo()
+            return
+        self._capture_edit_state()
+        if self.undo_stack.canRedo():
+            self.undo_stack.redo()
+
+    def _is_text_editor_focused(self):
+        focused = QApplication.focusWidget()
+        return isinstance(focused, (QLineEdit, QPlainTextEdit)) or (
+            isinstance(focused, QAbstractSpinBox) and focused.lineEdit() is not None
+            and focused.lineEdit().hasFocus()
+        )
+
+    def _snapshot_edit_state(self):
+        rows = []
+        for row in range(self.table.rowCount()):
+            rows.append((
+                self.table.item(row, 0).text(), self.table.item(row, 1).text(),
+                self.table.item(row, 2).text(), self.table.cellWidget(row, 3).value(),
+                self.table.cellWidget(row, 4).currentText(),
+                self._subtitle_row_color(self.table.cellWidget(row, 5)),
+                self._subtitle_positions[row], self._subtitle_custom_positions[row],
+                self._overlay_rows.get(row),
+                self._layer_rows[row],
+            ))
+        views = tuple(self._video_views)
+        clip = self.clip
+        overlay_values = tuple(self._overlay_rows[row] for row in sorted(self._overlay_rows))
+        if self.clip is not None:
+            layer_order = tuple(
+                ("overlay", index) if kind == "overlay" else (kind, index)
+                for kind, index in self._layer_rows
+            )
+        else:
+            layer_order = ()
+        return {
+            "rows": tuple(rows), "clip": clip, "subtitles": self.subtitles,
+            "overlays": overlay_values, "layer_order": layer_order,
+            "default_font_size": self.default_font_size,
+            "global_size": self.global_size_spin.value(),
+            "default_font_family": self.default_font_family,
+            "default_subtitle_color": self.default_subtitle_color,
+            "default_position": self.default_position,
+            "default_x": self.default_x, "default_y": self.default_y,
+            "default_position_changed": self._default_position_changed,
+            "composition": (self.composition_mode.currentData(), self.zoom_slider.value(),
+                            self.center_x_slider.value(), self.center_y_slider.value(),
+                            self.band_slider.value()),
+            "orientation": self.orientation_combo.currentData(),
+            "subtitle_x": self.subtitle_x_slider.value(),
+            "subtitle_y": self.subtitle_y_slider.value(),
+            "overlay_x": self.overlay_x_slider.value(),
+            "overlay_y": self.overlay_y_slider.value(),
+            "overlay_width": self.overlay_width_slider.value(),
+            "view_controls": tuple(slider.value() for slider in self.view_controls),
+            "views": views, "selected_view": self.views_combo.currentIndex(),
+            "dual_region": self.clip.dual_region if self.clip else False,
+            "camera_region": self.clip.camera_region if self.clip else None,
+            "gameplay_region": self.clip.gameplay_region if self.clip else None,
+        }
+
+    def _capture_edit_state(self):
+        if self._restoring_edit_state or getattr(self, "_load_state_rows", False) or self._last_edit_state is None:
+            return
+        current = self._snapshot_edit_state()
+        if current == self._last_edit_state:
+            return
+        self.undo_stack.push(_DialogStateCommand(
+            self, self._last_edit_state, current, self.tr("Edit settings")
+        ))
+        self._last_edit_state = current
+
+    def _schedule_edit_state_capture(self, *_args):
+        timer = getattr(self, "_undo_capture_timer", None)
+        if not self._restoring_edit_state and timer is not None:
+            timer.start()
+
+    def _record_structural_edit(self, text="Edit subtitles"):
+        self._undo_capture_timer.stop()
+        before = self._last_edit_state
+        after = self._snapshot_edit_state()
+        if before is None or before == after:
+            return
+        self.undo_stack.push(_DialogStateCommand(self, before, after, self.tr(text)))
+        self._last_edit_state = after
+
+    def _restore_edit_state(self, state):
+        self._restoring_edit_state = True
+        self._load_state_rows = True
+        self._undo_capture_timer.stop()
+        self._table_update_guard = True
+        self._position_controls_guard = True
+        self._composition_guard = True
+        self.table.setRowCount(0)
+        self._overlay_rows = {}
+        self._subtitle_custom_positions = []
+        self._subtitle_positions = []
+        self._layer_rows = []
+        self._video_views = list(state["views"])
+        selected_view = state["selected_view"]
+        self.views_combo.setCurrentIndex(
+            selected_view if 0 <= selected_view < len(self._video_views) else -1
+        )
+        self.clip = state["clip"]
+        self.subtitles = state["subtitles"]
+        self.default_font_size = state["default_font_size"]
+        self.default_font_family = state["default_font_family"]
+        self.default_subtitle_color = state["default_subtitle_color"]
+        self.settings.setValue("subtitles/color", self.default_subtitle_color)
+        self._update_global_color_button()
+        self.default_position = state["default_position"]
+        self.default_x, self.default_y = state["default_x"], state["default_y"]
+        self._default_position_changed = state["default_position_changed"]
+        for row, saved in enumerate(state["rows"]):
+            start, end, text, size, family, color, position, coordinates, overlay, layer = saved
+            if overlay is None:
+                self._append(_parse_time(start), _parse_time(end), text, size, position,
+                             coordinates[0], coordinates[1], family, color)
+            else:
+                self._append_overlay_row(overlay, _parse_time(start), _parse_time(end))
+            self._subtitle_positions[row] = position
+            self._subtitle_custom_positions[row] = coordinates
+            self._layer_rows[row] = layer
+        self._table_update_guard = False
+        self._composition_guard = True
+        self.orientation_combo.setCurrentIndex(max(0, self.orientation_combo.findData(state["orientation"])))
+        mode, zoom, center_x, center_y, band = state["composition"]
+        self.composition_mode.setCurrentIndex(max(0, self.composition_mode.findData(mode)))
+        for slider, value in ((self.zoom_slider, zoom), (self.center_x_slider, center_x),
+                              (self.center_y_slider, center_y), (self.band_slider, band),
+                              (self.subtitle_x_slider, state["subtitle_x"]),
+                              (self.subtitle_y_slider, state["subtitle_y"])):
+            slider.setValue(value)
+        self.font_combo.setCurrentText(self.default_font_family)
+        self.global_size_spin.setValue(state["global_size"])
+        self.subtitle_x_slider.setValue(state["subtitle_x"])
+        self.subtitle_y_slider.setValue(state["subtitle_y"])
+        self.overlay_x_slider.setValue(state["overlay_x"])
+        self.overlay_y_slider.setValue(state["overlay_y"])
+        self.overlay_width_slider.setValue(state["overlay_width"])
+        for slider, value, label in zip(
+            self.view_controls, state["view_controls"], self.view_control_value_labels
+        ):
+            slider.setValue(value)
+            label.setText(f"{value}%")
+        self._position_controls_guard = False
+        self._table_update_guard = False
+        if self.clip is not None:
+            self.clip = Clip(
+                self.clip.start_ms, self.clip.end_ms, self.clip.number, self.subtitles,
+                self.default_font_size, self.clip.subtitle_position,
+                self.clip.portrait_composition, self.clip.landscape_composition,
+                self.default_x, self.default_y, self.default_font_family,
+                state["overlays"], state["dual_region"], state["camera_region"],
+                state["gameplay_region"], tuple(self._video_views), state["layer_order"])
+        self._position_controls_guard = False
+        self._apply_clip_visual_settings()
+        self._refresh_preview()
+        self._refresh_overlay_list()
+        self._update_view_buttons()
+        self._position_controls_guard = False
+        self._composition_guard = True
+        self._last_edit_state = self._snapshot_edit_state()
+        self._load_state_rows = False
+        self._restoring_edit_state = False
+
 
     def _read_saved_presets(self, key):
         try:
@@ -777,9 +1176,8 @@ class SubtitleDialog(QDialog):
         self.center_y_slider.setValue(round(composition.center_y * 100))
         self.band_slider.setValue(round(composition.band_height * 100))
         self._composition_guard = True
-        self.video_widget.set_composition(composition, orientation)
-        self.general_video_widget.set_composition(composition, orientation)
         self._apply_clip_visual_settings()
+        self._refresh_preview()
         self._update_zone_quality_status()
 
     def _apply_clip_visual_settings(self):
@@ -799,6 +1197,7 @@ class SubtitleDialog(QDialog):
         ))
         self.general_video_widget.dual_region = False
         self.general_video_widget.set_composition(composition, orientation)
+        self.video_widget.set_video_views(self.clip.video_views)
         self.general_video_widget.set_video_views(self.clip.video_views)
         self.general_video_widget.set_selected_video_view(self.views_combo.currentIndex())
         self.general_video_widget.set_composition_interaction(bool(self.clip.video_views))
@@ -863,6 +1262,7 @@ class SubtitleDialog(QDialog):
         self.select_source_region_button.setChecked(False)
         self._select_view(index)
         self.source_preview_title.setText(self.tr("Crop saved — draw again to adjust it."))
+        self._record_structural_edit("Change source crop")
         self._apply_clip_visual_settings()
 
     def rename_view(self):
@@ -883,6 +1283,7 @@ class SubtitleDialog(QDialog):
         )
         self.views_combo.setItemText(index, name)
         self.clip = self._clip_with_visual_settings(video_views=tuple(self._video_views))
+        self._record_structural_edit("Rename video view")
         self._apply_clip_visual_settings()
 
     def _video_view_dragged(self, index, x, y, width, height):
@@ -894,6 +1295,7 @@ class SubtitleDialog(QDialog):
             x, y, width, height, current.name,
         )
         self.clip = self._clip_with_visual_settings(video_views=tuple(self._video_views))
+        self._schedule_edit_state_capture()
         values = (x, y, width, height)
         for slider, value, label in zip(
             self.view_controls[4:], values, self.view_control_value_labels[4:]
@@ -953,6 +1355,8 @@ class SubtitleDialog(QDialog):
         self._update_zone_quality_status()
 
     def _view_control_changed(self, *_args):
+        if self._restoring_edit_state:
+            return
         index = self.views_combo.currentIndex()
         if not 0 <= index < len(self._video_views):
             return
@@ -972,8 +1376,10 @@ class SubtitleDialog(QDialog):
         current = self._video_views[index]
         self._video_views[index] = VideoView(*values[:4], *values[4:], current.name)
         self.clip = self._clip_with_visual_settings(video_views=tuple(self._video_views))
+        self._schedule_edit_state_capture()
         self._apply_clip_visual_settings()
         self._update_zone_quality_status()
+        self._record_structural_edit("Move video view")
 
     def copy_view(self):
         index = self.views_combo.currentIndex()
@@ -994,6 +1400,7 @@ class SubtitleDialog(QDialog):
         self.clip = self._clip_with_visual_settings(video_views=tuple(self._video_views))
         self._select_view(index)
         self._apply_clip_visual_settings()
+        self._record_structural_edit("Paste video view")
 
     def add_view(self):
         if self.clip is None or len(self._video_views) >= 5:
@@ -1003,12 +1410,6 @@ class SubtitleDialog(QDialog):
         if count == 0:
             view = VideoView(name=name)
         else:
-            if count == 1:
-                first = self._video_views[0]
-                self._video_views[0] = VideoView(
-                    first.source_x, first.source_y, first.source_width, first.source_height,
-                    0, 0, 1, 1, first.name,
-                )
             inset_positions = ((0.68, 0.05), (0.68, 0.36), (0.68, 0.67), (0.37, 0.67))
             x, y = inset_positions[min(count - 1, len(inset_positions) - 1)]
             view = VideoView(x=x, y=y, width=0.27, height=0.27, name=name)
@@ -1020,6 +1421,7 @@ class SubtitleDialog(QDialog):
         self._update_view_buttons()
         self.select_source_region_button.setChecked(True)
         self._apply_clip_visual_settings()
+        self._record_structural_edit("Add video view")
 
     def arrange_views(self):
         count = len(self._video_views)
@@ -1041,6 +1443,7 @@ class SubtitleDialog(QDialog):
         self.clip = self._clip_with_visual_settings(video_views=tuple(self._video_views))
         self._select_view(self.views_combo.currentIndex())
         self._apply_clip_visual_settings()
+        self._record_structural_edit("Arrange video views")
 
     def remove_view(self):
         index = self.views_combo.currentIndex()
@@ -1051,13 +1454,16 @@ class SubtitleDialog(QDialog):
         self.views_combo.removeItem(index)
         self._update_view_buttons()
         self._apply_clip_visual_settings()
+        self._record_structural_edit("Remove video view")
 
     def _clip_with_visual_settings(self, **changes):
         values = {"subtitle_font_family": self.font_combo.currentText().strip() or "DejaVu Sans",
-                  "overlays": self.clip.overlays, "dual_region": self.clip.dual_region,
+                  "overlays": tuple(self._overlay_rows[row] for row in sorted(self._overlay_rows)),
+                  "dual_region": self.clip.dual_region,
                   "camera_region": self.clip.camera_region,
                   "gameplay_region": self.clip.gameplay_region,
-                  "video_views": tuple(self._video_views)}
+                  "video_views": tuple(self._video_views),
+                  "layer_order": self.clip.layer_order}
         values.update(changes)
         return Clip(self.clip.start_ms, self.clip.end_ms, self.clip.number, self.subtitles,
                     self.clip.subtitle_font_size, self.clip.subtitle_position,
@@ -1127,6 +1533,7 @@ class SubtitleDialog(QDialog):
             self._save_overlay_rows()
         except ValueError:
             return
+        self._schedule_edit_state_capture()
 
     def _refresh_overlay_list(self):
         """Met à jour les réglages de position pour l'incrustation sélectionnée."""
@@ -1145,18 +1552,47 @@ class SubtitleDialog(QDialog):
     def _save_overlay_rows(self):
         if self.clip is None:
             return
-        self.clip = self._clip_with_visual_settings(overlays=tuple(
-            self._overlay_rows[row] for row in sorted(self._overlay_rows)
-        ))
+        subtitles = []
+        overlays = []
+        layer_order = []
+        normalized_rows = []
+        for row, (kind, _old_index) in enumerate(self._layer_rows):
+            start = _parse_time(self.table.item(row, 0).text())
+            end = _parse_time(self.table.item(row, 1).text())
+            if kind == "subtitle":
+                custom_x, custom_y = self._subtitle_custom_positions[row]
+                size_widget, font_widget = (self.table.cellWidget(row, column) for column in (3, 4))
+                previous = self.subtitles[_old_index] if _old_index < len(self.subtitles) else None
+                subtitles.append(Subtitle(
+                    start, end, self.table.item(row, 2).text(),
+                    size_widget.value() if size_widget is not None else (previous.font_size if previous else self.default_font_size),
+                    self._subtitle_positions[row], custom_x, custom_y,
+                    font_widget.currentText() if font_widget is not None else (previous.font_family if previous else self.default_font_family),
+                    self._subtitle_row_color(self.table.cellWidget(row, 5)),
+                ))
+                layer_order.append(("subtitle", len(subtitles) - 1))
+                normalized_rows.append(("subtitle", len(subtitles) - 1))
+            else:
+                old = self._overlay_rows[row]
+                from app.models.video_overlay import VideoOverlay
+                overlays.append(VideoOverlay(old.path, old.x, old.y, old.width, start, end))
+                layer_order.append(("overlay", len(overlays) - 1))
+                normalized_rows.append(("overlay", len(overlays) - 1))
+        self.subtitles = tuple(subtitles)
+        self._layer_rows = normalized_rows
+        self.clip = self._clip_with_visual_settings(overlays=tuple(overlays),
+                                                    layer_order=tuple(layer_order))
         self._preview_active_overlays = None
         self._apply_clip_visual_settings()
         self._preview_active_overlays = None
         self._update_preview_subtitle(self.player.position())
         self._refresh_overlay_list()
+        self._schedule_edit_state_capture()
 
     def _append_overlay_row(self, overlay, start_ms, end_ms):
         from app.models.video_overlay import VideoOverlay
         row = self.table.rowCount()
+        self._layer_rows.append(("overlay", sum(kind == "overlay" for kind, _index in self._layer_rows)))
         stored = VideoOverlay(overlay.path, overlay.x, overlay.y, overlay.width, start_ms, end_ms)
         self._overlay_rows[row] = stored
         while len(self._subtitle_custom_positions) <= row:
@@ -1174,8 +1610,12 @@ class SubtitleDialog(QDialog):
         size.setEnabled(False)
         font = NoWheelComboBox(self.table)
         font.setEnabled(False)
+        color = QPushButton(self.table)
+        self._set_color_button(color, "#FFFFFF")
+        color.setEnabled(False)
         self.table.setCellWidget(row, 3, size)
         self.table.setCellWidget(row, 4, font)
+        self.table.setCellWidget(row, 5, color)
         self._table_update_guard = False
 
     def add_overlay(self):
@@ -1191,6 +1631,7 @@ class SubtitleDialog(QDialog):
         self._append_overlay_row(VideoOverlay(filename), 0, self.clip.duration_ms)
         self._save_overlay_rows()
         self.table.setCurrentCell(row, 0)
+        self._record_structural_edit("Add overlay")
 
     def remove_overlays(self):
         row = self.table.currentRow()
@@ -1207,6 +1648,7 @@ class SubtitleDialog(QDialog):
         }
         self._table_update_guard = False
         self._save_overlay_rows()
+        self._record_structural_edit("Remove overlay")
 
     def _font_changed(self, family):
         family = family.strip() or "DejaVu Sans"
@@ -1220,6 +1662,7 @@ class SubtitleDialog(QDialog):
         for widget in (self.video_widget, self.general_video_widget):
             widget.subtitle_font_family = family
             widget.update()
+        self._schedule_edit_state_capture()
 
     def generate_subtitles(self):
         """Lance la génération directement depuis l’éditeur du clip courant."""
@@ -1239,11 +1682,13 @@ class SubtitleDialog(QDialog):
         self._subtitle_custom_positions.clear()
         self._subtitle_positions.clear()
         self.subtitles = ()
+        self._layer_rows.clear()
         for start, end, text in rows:
             self._append(start, end, text, self.default_font_size,
                          self.default_position, self.default_x, self.default_y,
                          self.default_font_family)
         self._refresh_preview()
+        self._schedule_edit_state_capture()
 
     def _transcription_failed(self, error):
         messages = {
@@ -1276,11 +1721,16 @@ class SubtitleDialog(QDialog):
                          self.subtitle_x_slider.value() / 100,
                          self.subtitle_y_slider.value() / 100,
                          visual_clip.subtitle_font_family, visual_clip.overlays,
-                         visual_clip.dual_region, visual_clip.camera_region, visual_clip.gameplay_region, visual_clip.video_views)
+                         visual_clip.dual_region, visual_clip.camera_region, visual_clip.gameplay_region,
+                         visual_clip.video_views, visual_clip.layer_order)
         self.video_widget.common_subtitle_x = self.clip.subtitle_x
         self.video_widget.common_subtitle_y = self.clip.subtitle_y
         self.video_widget.set_composition(composition, orientation)
         self.general_video_widget.set_composition(composition, orientation)
+        self.video_widget.set_video_views(self.clip.video_views)
+        self.general_video_widget.set_video_views(self.clip.video_views)
+        self._refresh_preview()
+        self._schedule_edit_state_capture()
 
     def _table_selection_changed(self, current_row, *_args):
         self._select_overlay(current_row)
@@ -1314,6 +1764,7 @@ class SubtitleDialog(QDialog):
         self.position_preset_combo.setCurrentIndex(self._nearest_position_preset(x / 100, y / 100))
         self._position_controls_guard = False
         self._refresh_preview()
+        self._schedule_edit_state_capture()
 
     def _subtitle_position_for_row(self, row):
         return self._subtitle_custom_positions[row]
@@ -1353,6 +1804,7 @@ class SubtitleDialog(QDialog):
             self.subtitle_y_slider.setValue(round(y * 100))
         self._position_controls_guard = False
         self._refresh_preview()
+        self._schedule_edit_state_capture()
 
     def _select_subtitle_row(self, row):
         if 0 <= row < self.table.rowCount():
@@ -1415,6 +1867,7 @@ class SubtitleDialog(QDialog):
                         _parse_time(start_item.text()), _parse_time(end_item.text()),
                         text_item.text(), size.value(), self._subtitle_positions[row],
                         custom_x, custom_y, self.table.cellWidget(row, 4).currentText(),
+                        self._subtitle_row_color(self.table.cellWidget(row, 5)),
                     ))
             self.subtitles = tuple(subtitles)
         except (ValueError, AttributeError):
@@ -1533,6 +1986,8 @@ class SubtitleDialog(QDialog):
             self.general_video_widget.set_subtitle_overlays(())
             self.video_widget.set_overlay_images(())
             self.general_video_widget.set_overlay_images(())
+            self.video_widget.set_layer_order(())
+            self.general_video_widget.set_layer_order(())
             self._preview_active_overlays = ()
             return
         relative = position_ms - (self.clip.start_ms if self.clip else 0)
@@ -1540,13 +1995,24 @@ class SubtitleDialog(QDialog):
                   if item.start_ms <= relative < item.end_ms]
         active_subtitles = [item for _index, item in active]
         active_indices = [index for index, _item in active]
+        active_overlay_rows = [row for row, overlay in sorted(self._overlay_rows.items())
+                               if overlay.start_ms is None or overlay.start_ms <= relative < overlay.end_ms
+                               or row == self.table.currentRow()]
+        overlay_sources = {self._layer_rows[row][1]: index
+                           for index, row in enumerate(active_overlay_rows)}
+        active_layer_order = tuple(
+            (kind, source if kind == "subtitle" else overlay_sources[source])
+            for kind, source in self._layer_rows
+            if (kind == "subtitle" and source in active_indices)
+            or (kind == "overlay" and source in overlay_sources)
+        )
+        self.video_widget.set_layer_order(active_layer_order)
+        self.general_video_widget.set_layer_order(active_layer_order)
         self.video_widget.set_subtitle_overlays(active_subtitles, active_indices)
         self.general_video_widget.set_subtitle_overlays(active_subtitles, active_indices)
         if self.clip is not None:
             self.video_widget.set_overlay_preview_time(relative)
-            active_rows = [row for row, overlay in sorted(self._overlay_rows.items())
-                           if (overlay.start_ms is None or overlay.start_ms <= relative < overlay.end_ms
-                               or row == self.table.currentRow())]
+            active_rows = active_overlay_rows
             active_overlays = tuple(self._overlay_rows[row] for row in active_rows)
             if active_overlays != self._preview_active_overlays:
                 self._preview_active_overlays = active_overlays
@@ -1563,8 +2029,9 @@ class SubtitleDialog(QDialog):
         super().closeEvent(event)
 
     def _append(self, start_ms, end_ms, text, font_size=30, position="bottom",
-                position_x=None, position_y=None, font_family=None):
+                position_x=None, position_y=None, font_family=None, color=None):
         row = self.table.rowCount()
+        self._layer_rows.append(("subtitle", sum(kind == "subtitle" for kind, _index in self._layer_rows)))
         # Stocker un seul couple X/Y par ligne ; convertir l'ancien alignement
         # vertical en coordonnées dès le chargement, sans contrôle concurrent.
         default_y = {"top": 0.12, "center": 0.5, "bottom": self.default_y}.get(
@@ -1585,6 +2052,7 @@ class SubtitleDialog(QDialog):
         size.setRange(1, 96)
         size.setValue(font_size)
         size.valueChanged.connect(self._refresh_preview)
+        size.valueChanged.connect(self._schedule_edit_state_capture)
         self.table.setCellWidget(row, 3, size)
         font = NoWheelComboBox(self.table)
         font.addItems(sorted(QFontDatabase.families(), key=str.casefold))
@@ -1593,7 +2061,19 @@ class SubtitleDialog(QDialog):
             font.addItem(family)
         font.setCurrentText(family)
         font.currentTextChanged.connect(self._refresh_preview)
+        font.currentTextChanged.connect(self._schedule_edit_state_capture)
         self.table.setCellWidget(row, 4, font)
+        color_button = QPushButton(self.table)
+        color_button.setProperty("subtitleRow", row)
+        selected_color = QColor(color or self.default_subtitle_color)
+        color_button.setProperty(
+            "subtitleColor", selected_color.name().upper() if selected_color.isValid() else "#FFFFFF"
+        )
+        color_button.clicked.connect(self._choose_row_color)
+        color_button.clicked.connect(self._refresh_preview)
+        color_button.clicked.connect(self._schedule_edit_state_capture)
+        self.table.setCellWidget(row, 5, color_button)
+        self._update_color_button(color_button)
 
     def apply_size_to_all(self):
         """Applique la taille choisie à chaque sous-titre existant dans le clip."""
@@ -1601,6 +2081,57 @@ class SubtitleDialog(QDialog):
         for row in range(self.table.rowCount()):
             self.table.cellWidget(row, 3).setValue(self.global_size_spin.value())
         self._refresh_preview()
+
+    @staticmethod
+    def _set_color_button(button, color):
+        button.setProperty("subtitleColor", color)
+        button.setText(color)
+        button.setStyleSheet(
+            f"QPushButton {{ background-color: {color}; color: "
+            f"{'black' if QColor(color).lightness() > 127 else 'white'}; }}"
+        )
+
+    def _update_color_button(self, button):
+        color = button.property("subtitleColor") or "#FFFFFF"
+        self._set_color_button(button, color)
+
+    @staticmethod
+    def _subtitle_row_color(button):
+        """Retourne la couleur de référence, sans dépendre du texte affiché."""
+        color = QColor(button.property("subtitleColor") or "#FFFFFF")
+        return color.name().upper() if color.isValid() else "#FFFFFF"
+
+    def _update_global_color_button(self):
+        self._set_color_button(self.global_color_button, self.default_subtitle_color)
+
+    def _choose_row_color(self):
+        button = self.sender()
+        current = QColor(button.property("subtitleColor"))
+        color = QColorDialog.getColor(current, self, self.tr("Choose subtitle color"))
+        if color.isValid():
+            self._set_color_button(button, color.name().upper())
+            self._refresh_preview()
+            self._schedule_edit_state_capture()
+
+    def _choose_global_color(self):
+        color = QColorDialog.getColor(
+            QColor(self.default_subtitle_color), self, self.tr("Choose subtitle color")
+        )
+        if color.isValid():
+            self.default_subtitle_color = color.name().upper()
+            self.settings.setValue("subtitles/color", self.default_subtitle_color)
+            self._update_global_color_button()
+            self._schedule_edit_state_capture()
+
+    def apply_color_to_all(self):
+        """Applique la couleur par défaut à chaque ligne de sous-titre."""
+        for row in range(self.table.rowCount()):
+            if row not in self._overlay_rows:
+                self._set_color_button(
+                    self.table.cellWidget(row, 5), self.default_subtitle_color
+                )
+        self._refresh_preview()
+        self._schedule_edit_state_capture()
 
     def apply_font_to_all(self):
         """Applique la police globale choisie à chaque ligne du tableau."""
@@ -1628,9 +2159,12 @@ class SubtitleDialog(QDialog):
         )
         family = (self.table.cellWidget(previous_subtitle_row, 4).currentText()
                   if previous_subtitle_row is not None else self.default_font_family)
-        self._append(start, start + 2_000, "", size, position, position_x, position_y, family)
+        color = (self.table.cellWidget(previous_subtitle_row, 5).property("subtitleColor")
+                 if previous_subtitle_row is not None else self.default_subtitle_color)
+        self._append(start, start + 2_000, "", size, position, position_x, position_y, family, color)
         self.table.setCurrentCell(row, 2)
         self.table.editItem(self.table.item(row, 2))
+        self._record_structural_edit("Add subtitle")
 
     def remove_selected(self):
         rows = sorted({index.row() for index in self.table.selectionModel().selectedRows()}, reverse=True)
@@ -1640,6 +2174,7 @@ class SubtitleDialog(QDialog):
             self._overlay_rows.pop(row, None)
             self._subtitle_custom_positions.pop(row)
             self._subtitle_positions.pop(row)
+            self._layer_rows.pop(row)
             self.table.removeRow(row)
             self._overlay_rows = {
                 old_row - (old_row > row): overlay
@@ -1648,11 +2183,103 @@ class SubtitleDialog(QDialog):
         if self.clip is not None:
             self._save_overlay_rows()
         self._refresh_preview()
+        self._record_structural_edit("Remove subtitles")
+
+    def _swap_table_rows(self, first, second):
+        """Échange deux lignes sans déplacer les widgets Qt entre leurs cases."""
+        row_items = [self.table.takeItem(first, column) for column in range(3)]
+        target_items = [self.table.takeItem(second, column) for column in range(3)]
+        self._layer_rows[first], self._layer_rows[second] = self._layer_rows[second], self._layer_rows[first]
+
+        def widget_state(row, column):
+            widget = self.table.cellWidget(row, column)
+            if widget is None:
+                return None
+            if column == 3:
+                return ("spin", widget.value(), widget.minimum(), widget.maximum(),
+                        widget.isEnabled())
+            if column == 4:
+                return ("combo", tuple(widget.itemText(index) for index in range(widget.count())),
+                        widget.currentText(), widget.isEnabled())
+            return ("color", widget.property("subtitleColor"), widget.isEnabled())
+
+        row_widgets = [widget_state(first, column) for column in (3, 4, 5)]
+        target_widgets = [widget_state(second, column) for column in (3, 4, 5)]
+        for row in (first, second):
+            for column in (3, 4, 5):
+                self.table.removeCellWidget(row, column)
+
+        for column, item in enumerate(target_items):
+            self.table.setItem(first, column, item)
+        for column, item in enumerate(row_items):
+            self.table.setItem(second, column, item)
+
+        def restore_widgets(row, states):
+            for column, state in zip((3, 4, 5), states):
+                if state is None:
+                    continue
+                if state[0] == "spin":
+                    _kind, value, minimum, maximum, enabled = state
+                    widget = NoWheelSpinBox(self.table)
+                    widget.setRange(minimum, maximum)
+                    widget.setValue(value)
+                    widget.valueChanged.connect(self._refresh_preview)
+                elif column == 4:
+                    _kind, items, current_text, enabled = state
+                    widget = NoWheelComboBox(self.table)
+                    widget.addItems(items)
+                    widget.setCurrentText(current_text)
+                    widget.currentTextChanged.connect(self._refresh_preview)
+                else:
+                    _kind, color, enabled = state
+                    widget = QPushButton(self.table)
+                    self._set_color_button(widget, color or "#FFFFFF")
+                    widget.clicked.connect(self._choose_row_color)
+                    widget.clicked.connect(self._refresh_preview)
+                    widget.clicked.connect(self._schedule_edit_state_capture)
+                widget.setEnabled(enabled)
+                self.table.setCellWidget(row, column, widget)
+
+        restore_widgets(first, target_widgets)
+        restore_widgets(second, row_widgets)
+
+        row_overlay = self._overlay_rows.pop(first, None)
+        target_overlay = self._overlay_rows.pop(second, None)
+        if target_overlay is not None:
+            self._overlay_rows[first] = target_overlay
+        if row_overlay is not None:
+            self._overlay_rows[second] = row_overlay
+        self._subtitle_custom_positions[first], self._subtitle_custom_positions[second] = (
+            self._subtitle_custom_positions[second], self._subtitle_custom_positions[first]
+        )
+        self._subtitle_positions[first], self._subtitle_positions[second] = (
+            self._subtitle_positions[second], self._subtitle_positions[first]
+        )
+
+    def _move_table_row(self, source, target):
+        """Déplace une ligne à sa destination de dépôt."""
+        if not (0 <= source < self.table.rowCount() and 0 <= target < self.table.rowCount()):
+            return
+        if source == target:
+            return
+        self._table_update_guard = True
+        step = 1 if target > source else -1
+        for current in range(source, target, step):
+            self._swap_table_rows(current, current + step)
+        self._table_update_guard = False
+        self.table.setCurrentCell(target, 2)
+        if self.clip is not None:
+            self._save_overlay_rows()
+        else:
+            self._refresh_overlay_list()
+        self._refresh_preview()
+        self._record_structural_edit("Reorder subtitles")
 
     def _accept_if_valid(self):
         try:
             result = []
             overlays = []
+            layer_order = []
             for row in range(self.table.rowCount()):
                 start_item, end_item, text_item = (self.table.item(row, column) for column in range(3))
                 start = _parse_time(start_item.text())
@@ -1661,15 +2288,18 @@ class SubtitleDialog(QDialog):
                     old = self._overlay_rows[row]
                     from app.models.video_overlay import VideoOverlay
                     overlays.append(VideoOverlay(old.path, old.x, old.y, old.width, start, end))
+                    layer_order.append(("overlay", len(overlays) - 1))
                     continue
                 text = text_item.text()
                 custom_x, custom_y = self._subtitle_custom_positions[row]
                 position = self._subtitle_positions[row]
                 result.append(Subtitle(start, end, text, self.table.cellWidget(row, 3).value(),
                                        position, custom_x, custom_y,
-                                       self.table.cellWidget(row, 4).currentText()))
-            result.sort(key=lambda subtitle: (subtitle.start_ms, subtitle.end_ms))
+                                       self.table.cellWidget(row, 4).currentText(),
+                                       self.table.cellWidget(row, 5).property("subtitleColor")))
+                layer_order.append(("subtitle", len(result) - 1))
             self.subtitles = tuple(result)
+            self._layer_rows = list(layer_order)
             if self.clip and any(item.end_ms > self.clip.duration_ms for item in result):
                 raise ValueError("Subtitle times must stay within the selected clip.")
             if self.clip and any(item.end_ms > self.clip.duration_ms for item in overlays):
@@ -1681,6 +2311,7 @@ class SubtitleDialog(QDialog):
         self.default_font_size = self.global_size_spin.value()
         self.default_font_family = self.font_combo.currentText().strip() or "DejaVu Sans"
         self.settings.setValue("subtitles/font_family", self.default_font_family)
+        self.settings.setValue("subtitles/color", self.default_subtitle_color)
         self.default_x = self.subtitle_x_slider.value() / 100
         self.default_y = self.subtitle_y_slider.value() / 100
         if self.clip:
@@ -1690,7 +2321,8 @@ class SubtitleDialog(QDialog):
                 self.center_x_slider.value() / 100, self.center_y_slider.value() / 100,
                 self.band_slider.value() / 100,
             )
-            visual_clip = self._clip_with_visual_settings(overlays=tuple(overlays))
+            visual_clip = self._clip_with_visual_settings(overlays=tuple(overlays),
+                                                          layer_order=tuple(layer_order))
             self.clip = Clip(visual_clip.start_ms, visual_clip.end_ms, visual_clip.number,
                              self.subtitles, self.default_font_size,
                              visual_clip.subtitle_position,
@@ -1699,7 +2331,7 @@ class SubtitleDialog(QDialog):
                              self.default_x, self.default_y, visual_clip.subtitle_font_family,
                              visual_clip.overlays, visual_clip.dual_region,
                              visual_clip.camera_region, visual_clip.gameplay_region,
-                             visual_clip.video_views)
+                             visual_clip.video_views, visual_clip.layer_order)
         self.settings.setValue("subtitles/font_size", self.default_font_size)
         if self.subtitles:
             self.default_position = self.subtitles[-1].position

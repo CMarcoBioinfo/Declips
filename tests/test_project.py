@@ -33,10 +33,37 @@ class ProjectModelTests(unittest.TestCase):
             restored = Project.load(project_path)
 
             self.assertEqual(restored, project)
-            self.assertEqual(json.loads(project_path.read_text())["version"], 7)
+            self.assertEqual(json.loads(project_path.read_text())["version"], 8)
             self.assertEqual(restored.clips[0].subtitles, (Subtitle(0, 1200, "Hello", 36, "top"),))
             self.assertEqual(restored.clips[0].subtitle_position, "top")
-            self.assertEqual(json.loads(project_path.read_text())["version"], 7)
+            self.assertEqual(json.loads(project_path.read_text())["version"], 8)
+
+    def test_mixed_overlay_text_layer_order_survives_project_save_and_reload(self):
+        from app.models.video_overlay import VideoOverlay
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "vod.mp4"
+            source.touch()
+            project_path = Path(directory) / "layers.json"
+            subtitle = Subtitle(0, 1000, "Text")
+            overlay = VideoOverlay("image.png", start_ms=0, end_ms=1000)
+            order = (("overlay", 0), ("subtitle", 0))
+            project = Project(str(source), (Clip(0, 2000, 1, (subtitle,), overlays=(overlay,),
+                                                   layer_order=order),))
+            project.save(project_path)
+            self.assertEqual(Project.load(project_path), project)
+            self.assertEqual(json.loads(project_path.read_text())["clips"][0]["layer_order"],
+                             [["overlay", 0], ["subtitle", 0]])
+
+    def test_subtitle_colors_survive_project_save_and_reload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "vod.mp4"
+            project_path = Path(directory) / "colored.declic.json"
+            subtitle = Subtitle(0, 1500, "Color", color="#00AABB")
+            project = Project(str(source), (Clip(0, 3000, 1, (subtitle,)),))
+            project.save(project_path)
+            self.assertEqual(Project.load(project_path), project)
+            self.assertEqual(Project.load(project_path).clips[0].subtitles[0].color, "#00AABB")
 
     def test_per_subtitle_styles_survive_project_save_and_reload(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -71,7 +98,7 @@ class ProjectModelTests(unittest.TestCase):
             self.assertEqual(restored.clips[0].subtitles, (Subtitle(0, 500, "Crossing", 30, "bottom"),))
             self.assertEqual(restored.clips[1].subtitles, (Subtitle(500, 1000, "Only second", 30, "bottom"),))
             restored.save(project_path)
-            self.assertEqual(json.loads(project_path.read_text())["version"], 7)
+            self.assertEqual(json.loads(project_path.read_text())["version"], 8)
 
     def test_v2_project_migrates_with_default_compositions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -87,7 +114,7 @@ class ProjectModelTests(unittest.TestCase):
             self.assertEqual(restored.clips[0].portrait_composition, VideoComposition())
             self.assertEqual(restored.clips[0].landscape_composition, VideoComposition())
             restored.save(project_path)
-            self.assertEqual(json.loads(project_path.read_text())["version"], 7)
+            self.assertEqual(json.loads(project_path.read_text())["version"], 8)
 
     def test_visual_settings_survive_project_save_and_reload(self):
         from app.models.video_overlay import VideoOverlay
@@ -103,7 +130,7 @@ class ProjectModelTests(unittest.TestCase):
             Project(str(source), (clip,)).save(project_path)
             restored = Project.load(project_path)
             self.assertEqual(restored.clips[0], clip)
-            self.assertEqual(json.loads(project_path.read_text())["version"], 7)
+            self.assertEqual(json.loads(project_path.read_text())["version"], 8)
             self.assertEqual(restored.clips[0].overlays[0].start_ms, 500)
             self.assertEqual(restored.clips[0].overlays[0].end_ms, 1800)
 
@@ -118,7 +145,7 @@ class ProjectModelTests(unittest.TestCase):
             Project(str(source), (clip,)).save(project_path)
             restored = Project.load(project_path)
             self.assertEqual(restored.clips[0], clip)
-            self.assertEqual(json.loads(project_path.read_text())["version"], 7)
+            self.assertEqual(json.loads(project_path.read_text())["version"], 8)
 
     def test_unnamed_legacy_video_views_load_with_default_zone_name(self):
         with tempfile.TemporaryDirectory() as directory:

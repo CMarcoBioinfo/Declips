@@ -15,6 +15,7 @@ class Subtitle:
     position_x: float | None = None
     position_y: float | None = None
     font_family: str | None = None
+    color: str | None = None
 
     def __post_init__(self):
         if not isinstance(self.start_ms, int) or isinstance(self.start_ms, bool) or self.start_ms < 0:
@@ -40,6 +41,12 @@ class Subtitle:
             if not isinstance(self.font_family, str) or not self.font_family.strip():
                 raise ValueError("La police du sous-titre est invalide.")
             object.__setattr__(self, "font_family", self.font_family.strip())
+        if self.color is not None:
+            from PySide6.QtGui import QColor
+            color = QColor(self.color)
+            if not color.isValid():
+                raise ValueError("La couleur du sous-titre est invalide.")
+            object.__setattr__(self, "color", color.name().upper())
         if (self.position_x is None) != (self.position_y is None):
             raise ValueError("Les deux coordonnées du sous-titre doivent être définies ensemble.")
         if self.position_x is not None:

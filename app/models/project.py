@@ -38,7 +38,7 @@ class Project:
                     if left < right:
                         relative.append(Subtitle(left - clip.start_ms, right - clip.start_ms,
                                                  item.text, item.font_size, item.position,
-                                                 font_family=item.font_family))
+                                                 font_family=item.font_family, color=item.color))
                 migrated.append(Clip(clip.start_ms, clip.end_ms, clip.number, tuple(relative),
                                      clip.subtitle_font_size, clip.subtitle_position,
                                      clip.portrait_composition, clip.landscape_composition,
@@ -53,7 +53,7 @@ class Project:
         """Enregistre les sous-titres relatifs avec leur clip dans le projet."""
         project_path = Path(filename).expanduser()
         payload = {
-            "version": 7,
+            "version": 8,
             "source": self.source,
             "clips": [
                 {
@@ -64,7 +64,7 @@ class Project:
                         {"start_ms": item.start_ms, "end_ms": item.end_ms, "text": item.text,
                          "font_size": item.font_size, "position": item.position,
                          "position_x": item.position_x, "position_y": item.position_y,
-                         "font_family": item.font_family}
+                         "font_family": item.font_family, "color": item.color}
                         for item in clip.subtitles
                     ],
                     "subtitle_font_size": clip.subtitle_font_size,
@@ -77,6 +77,7 @@ class Project:
                          "start_ms": item.start_ms, "end_ms": item.end_ms}
                         for item in clip.overlays
                     ],
+                    "layer_order": clip.layer_order,
                     "dual_region": clip.dual_region,
                     "camera_region": clip.camera_region,
                     "gameplay_region": clip.gameplay_region,
@@ -112,7 +113,7 @@ class Project:
         project_path = Path(filename).expanduser().resolve()
         try:
             payload = json.loads(project_path.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict) or payload.get("version") not in (1, 2, 3, 4, 5, 6, 7):
+            if not isinstance(payload, dict) or payload.get("version") not in (1, 2, 3, 4, 5, 6, 7, 8):
                 raise ValueError("La version du fichier projet n'est pas prise en charge.")
             source = payload["source"]
             if not isinstance(source, str) or not source.strip():
@@ -142,7 +143,7 @@ class Project:
                 subtitles = [Subtitle(item["start_ms"], item["end_ms"], item["text"],
                                       item.get("font_size"), item.get("position"),
                                       item.get("position_x"), item.get("position_y"),
-                                      item.get("font_family"))
+                                      item.get("font_family"), item.get("color"))
                              for item in subtitles_data if isinstance(item, dict)]
                 if len(subtitles) != len(subtitles_data):
                     raise ValueError("Le clip contient un sous-titre invalide.")
@@ -180,7 +181,8 @@ class Project:
                                   data.get("subtitle_font_family", "DejaVu Sans"), tuple(overlays),
                                   data.get("dual_region", False),
                                   tuple(data.get("camera_region", (0, 0, 1, 0.5))),
-                                  tuple(data.get("gameplay_region", (0, 0.5, 1, 0.5))), tuple(views)))
+                                  tuple(data.get("gameplay_region", (0, 0.5, 1, 0.5))), tuple(views),
+                                  tuple(tuple(item) for item in data.get("layer_order", ()))))
             if len(clips) != len(clips_data):
                 raise ValueError("Le projet contient un clip invalide.")
             return cls(str(source_path), tuple(clips))

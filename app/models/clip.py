@@ -29,6 +29,7 @@ class Clip:
     camera_region: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 0.5)
     gameplay_region: tuple[float, float, float, float] = (0.0, 0.5, 1.0, 0.5)
     video_views: tuple[VideoView, ...] = field(default_factory=tuple)
+    layer_order: tuple[tuple[str, int], ...] = field(default_factory=tuple)
 
     def __post_init__(self):
         object.__setattr__(self, "subtitles", tuple(self.subtitles))
@@ -57,9 +58,23 @@ class Clip:
             Subtitle(item.start_ms, item.end_ms, item.text,
                      item.font_size if item.font_size is not None else self.subtitle_font_size,
                      item.position if item.position is not None else self.subtitle_position,
-                     item.position_x, item.position_y, item.font_family)
+                     item.position_x, item.position_y, item.font_family, item.color)
             for item in self.subtitles
         ))
+        expected_layers = {
+            *(('subtitle', index) for index in range(len(self.subtitles))),
+            *(('overlay', index) for index in range(len(self.overlays))),
+        }
+        layer_order = tuple(tuple(layer) for layer in self.layer_order)
+        if any(len(layer) != 2 or layer[0] not in {'subtitle', 'overlay'}
+               or not isinstance(layer[1], int) or isinstance(layer[1], bool)
+               for layer in layer_order):
+            raise ValueError("L’ordre des couches du clip est invalide.")
+        if not layer_order:
+            layer_order = tuple(sorted(expected_layers, key=lambda layer: (layer[0] != "subtitle", layer[1])))
+        if len(layer_order) != len(expected_layers) or set(layer_order) != expected_layers:
+            raise ValueError("L’ordre des couches du clip est invalide.")
+        object.__setattr__(self, "layer_order", layer_order)
         object.__setattr__(self, "video_views", tuple(self.video_views))
         if len(self.video_views) > 5 or any(not isinstance(item, VideoView) for item in self.video_views):
             raise ValueError("Un clip peut contenir de 0 à 5 vues vidéo valides.")

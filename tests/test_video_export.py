@@ -6,22 +6,24 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QPointF, QRect, QSettings, QTranslator, Qt
-from PySide6.QtGui import QImage, QMouseEvent, QPainter
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSettings, QTranslator, Qt
+from PySide6.QtGui import QImage, QMouseEvent, QPainter, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QHeaderView, QLineEdit, QPlainTextEdit
+from PySide6.QtWidgets import QApplication, QHeaderView, QLineEdit, QMessageBox, QPlainTextEdit
 
 from app.models.clip import Clip
 from app.models.project import Project
 from app.models.subtitle import Subtitle
 from app.models.video_composition import VideoComposition
 from app.models.video_view import VideoView
+from app.models.video_overlay import VideoOverlay
 from app.services.video_export import (_build_export_command, _write_clip_ass, _write_clip_subtitles,
                                        export_clip, unique_output_name, validate_output_names)
+from app.ui.clip_preview import ClipPreview
 from app.ui.export_dialog import ExportDialog
 
 
@@ -121,8 +123,65 @@ class VideoExportServiceTests(unittest.TestCase):
         graph = command[command.index("-filter_complex") + 1]
         self.assertIn("split=2[source_0][source_1]", graph)
         self.assertIn("[source_0]crop=iw*0.500000:ih*0.400000:iw*0.100000:ih*0.200000", graph)
+        self.assertIn("scale=540:1920:flags=bicubic,setsar=1[view_0]", graph)
+        self.assertNotIn("force_original_aspect_ratio", graph)
+        self.assertNotIn("pad=540:1920", graph)
         self.assertIn("overlay=x=W*0.500000:y=H*0.000000", graph)
         self.assertIn("color=c=black:s=1080x1920", graph)
+
+    def test_general_preview_filters_active_items_and_preserves_mixed_layer_order(self):
+        preview = ClipPreview.__new__(ClipPreview)
+        preview.active_clip = Clip(
+            1000, 3000, 1,
+            subtitles=(Subtitle(0, 500, "Expired"), Subtitle(500, 1500, "Front")),
+            overlays=(VideoOverlay("expired.png", start_ms=0, end_ms=500),
+                      VideoOverlay("active.png", start_ms=500, end_ms=1500)),
+            layer_order=(("overlay", 0), ("subtitle", 0), ("subtitle", 1), ("overlay", 1)),
+        )
+        preview.waiting_for_seek = False
+        preview._preview_active_overlays = None
+        preview.video_widget = Mock()
+
+        preview._position_changed(1750)
+
+        preview.video_widget.set_layer_order.assert_called_once_with(
+            (("subtitle", 0), ("overlay", 0))
+        )
+        preview.video_widget.set_subtitle_overlays.assert_called_once_with(
+            (preview.active_clip.subtitles[1],)
+        )
+        preview.video_widget.set_overlay_images.assert_called_once_with(
+            (preview.active_clip.overlays[1],)
+        )
+        preview.video_widget.set_overlay_preview_time.assert_called_once_with(750)
+
+    def test_mixed_layer_export_graph_follows_both_row_orders(self):
+        front_to_back = (("subtitle", 0), ("overlay", 0),
+                         ("subtitle", 1), ("overlay", 1))
+        for order, expected in (
+            (front_to_back, ("[layer_base][2:v]", "[layer_0]null[layer_1]",
+                             "[layer_1][1:v]", "[layer_2]null[layer_3]")),
+            (tuple(reversed(front_to_back)), ("[layer_base]null[layer_0]",
+                                              "[layer_0][1:v]", "[layer_1]null[layer_2]",
+                                              "[layer_2][2:v]")),
+        ):
+            with self.subTest(order=order):
+                clip = Clip(
+                    0, 1000, 1,
+                    subtitles=(Subtitle(0, 1000, "First text"), Subtitle(0, 1000, "Second text")),
+                    overlays=(VideoOverlay("first.png"), VideoOverlay("second.png")),
+                    layer_order=order,
+                )
+                command = _build_export_command(
+                    "ffmpeg", "source.mp4", clip, "out", layered=True
+                )
+                graph = command[command.index("-filter_complex") + 1]
+
+                # Subtitle placeholders are replaced with a subtitles filter at
+                # this same depth by export_clip.
+                for fragment in expected:
+                    self.assertIn(fragment, graph)
+                self.assertTrue(graph.endswith("[layer_3]null[vout]"))
 
     def test_dual_region_and_overlay_add_export_filter_inputs(self):
         from app.models.video_overlay import VideoOverlay
@@ -133,11 +192,23 @@ class VideoExportServiceTests(unittest.TestCase):
         command = _build_export_command("ffmpeg", "source.mp4", clip, "out")
         graph = command[command.index("-filter_complex") + 1]
         self.assertIn("split=2[camera_src][game_src]", graph)
-        self.assertIn("vstack=inputs=2", graph)
+        self.assertIn("scale=1080:960:flags=bicubic[camera]", graph)
+        self.assertIn("scale=1080:960:flags=bicubic[game]", graph)
+        self.assertIn("vstack=inputs=2,setsar=1[video_base]", graph)
+        self.assertNotIn("force_original_aspect_ratio", graph)
+        self.assertNotIn("pad=1080:960", graph)
         self.assertIn("[1:v]setpts=PTS-STARTPTS", graph)
         self.assertIn("overlay=x=W*0.750000-w/2", graph)
         self.assertIn("enable='between(t,0.200,0.800)'", graph)
         self.assertEqual(command.count("-stream_loop"), 1)
+
+    def test_ass_export_uses_subtitle_color(self):
+        with tempfile.TemporaryDirectory() as directory:
+            filename = Path(directory) / "colored.ass"
+            subtitle = Subtitle(0, 1000, "Colored", color="#12ABEF")
+            _write_clip_ass(Clip(0, 1000, 1), (subtitle,), filename)
+            text = filename.read_text()
+            self.assertIn("Style: Subtitle0,DejaVu Sans,30,&H00EFAB12", text)
 
     def test_ass_export_uses_selected_font_and_multiline_text(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -159,6 +230,137 @@ class VideoExportServiceTests(unittest.TestCase):
                        ("crop", 1, -0.1, 0.5), ("solid", 1, 0.5, 1.1)):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 VideoComposition(*values)
+
+    def test_preview_renders_the_selected_subtitle_color(self):
+        from app.ui.video_player import VideoDisplayWidget
+
+        app = QApplication.instance() or QApplication([])
+        widget = VideoDisplayWidget(minimum_size=(0, 0))
+        widget.resize(640, 360)
+        subtitle = Subtitle(0, 1000, "Colored", 48, color="#FF0000")
+        widget.set_subtitle_overlays((subtitle,))
+        output = QImage(widget.size(), QImage.Format.Format_RGB32)
+        output.fill(0x00FFFFFF)
+        painter = QPainter(output)
+        widget._paint_layers(painter)
+        painter.end()
+
+        red_pixels = sum(
+            1 for y in range(output.height()) for x in range(output.width())
+            if output.pixelColor(x, y).red() > 180
+            and output.pixelColor(x, y).green() < 100
+            and output.pixelColor(x, y).blue() < 100
+        )
+        self.assertGreater(red_pixels, 0)
+        widget.close()
+
+    def test_preview_zoom_slider_responds_to_mouse_wheel(self):
+        from app.ui.controls import WheelSlider
+
+        app = QApplication.instance() or QApplication([])
+        slider = WheelSlider(Qt.Orientation.Horizontal)
+        slider.setRange(100, 300)
+        slider.setSingleStep(10)
+        slider.setValue(150)
+        event = QWheelEvent(
+            QPointF(5, 5), QPointF(5, 5), QPoint(0, 0), QPoint(0, 120),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase, False,
+        )
+
+        slider.wheelEvent(event)
+
+        self.assertEqual(slider.value(), 160)
+        self.assertTrue(event.isAccepted())
+        slider.close()
+
+    def test_preview_wheel_zoom_and_click_to_toggle_playback(self):
+        from app.ui.video_player import VideoDisplayWidget
+
+        app = QApplication.instance() or QApplication([])
+        widget = VideoDisplayWidget(minimum_size=(0, 0))
+        widget.resize(400, 300)
+        zoom_changes = []
+        clicked = []
+        widget.previewZoomChanged.connect(zoom_changes.append)
+        widget.clicked.connect(lambda: clicked.append(True))
+        wheel = QWheelEvent(
+            QPointF(200, 150), QPointF(200, 150), QPoint(0, 0), QPoint(0, 120),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase, False,
+        )
+
+        widget.wheelEvent(wheel)
+        press = QMouseEvent(
+            QEvent.Type.MouseButtonPress, QPointF(200, 150),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        release = QMouseEvent(
+            QEvent.Type.MouseButtonRelease, QPointF(200, 150),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        widget.mousePressEvent(press)
+        widget.mouseReleaseEvent(release)
+
+        self.assertEqual(widget.preview_zoom, 1.1)
+        self.assertEqual(zoom_changes, [110])
+        self.assertEqual(clicked, [True])
+        self.assertEqual(widget.preview_pan, QPointF())
+        widget.close()
+
+    def test_preview_zoom_maps_pointer_back_to_video_coordinates(self):
+        from app.ui.video_player import VideoDisplayWidget
+
+        app = QApplication.instance() or QApplication([])
+        widget = VideoDisplayWidget(minimum_size=(0, 0))
+        widget.resize(400, 300)
+        widget.set_preview_zoom(2)
+
+        self.assertEqual(widget._preview_position(QPointF(250, 200)), QPointF(225, 175))
+        self.assertEqual(widget._preview_position(QPointF(200, 150)), QPointF(200, 150))
+        widget.close()
+
+    def test_preview_zoom_pan_moves_view_and_preserves_video_coordinates(self):
+        from app.ui.video_player import VideoDisplayWidget
+
+        app = QApplication.instance() or QApplication([])
+        widget = VideoDisplayWidget(minimum_size=(0, 0))
+        widget.resize(400, 300)
+        widget.set_preview_zoom(2)
+        start = QPointF(200, 150)
+        widget._start_preview_pan(start)
+        move = QMouseEvent(
+            QEvent.Type.MouseMove, QPointF(230, 170), Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        )
+        widget.mouseMoveEvent(move)
+
+        self.assertEqual(widget.preview_pan, QPointF(30, 20))
+        self.assertEqual(widget._preview_position(QPointF(230, 170)), start)
+        self.assertEqual(widget._clamp_preview_pan(QPointF(1000, 1000)), QPointF(200, 150))
+        widget.close()
+
+    def test_composed_preview_zoom_draws_from_original_frame_without_intermediate_scale(self):
+        from app.ui.video_player import VideoDisplayWidget
+
+        app = QApplication.instance() or QApplication([])
+        widget = VideoDisplayWidget(minimum_size=(0, 0))
+        widget.resize(320, 240)
+        widget.frame_image = QImage(640, 360, QImage.Format.Format_RGB32)
+        widget.set_composition(VideoComposition("crop", 2.0, 0.5, 0.5), "portrait")
+        painter = Mock()
+
+        widget._paint_composed_frame(painter, widget._composition_canvas_rect())
+
+        draw_args = painter.drawImage.call_args.args
+        self.assertIs(draw_args[1], widget.frame_image)
+        canvas = widget._composition_canvas_rect()
+        self.assertEqual(draw_args[0].width(), canvas.width())
+        self.assertEqual(draw_args[0].height(), canvas.height())
+        self.assertAlmostEqual(draw_args[2].width(), 360 * (9 / 16) / 2)
+        widget.close()
 
     def test_composed_preview_paints_all_modes_in_both_orientations(self):
         from app.ui.video_player import VideoDisplayWidget
@@ -272,7 +474,8 @@ class VideoExportServiceTests(unittest.TestCase):
             self.assertIn("Style: Subtitle1,DejaVu Sans,48", content)
             self.assertIn(",8,40,40,40,1", content)
             self.assertIn(",2,40,40,40,1", content)
-            self.assertIn("Dialogue: 0,0:00:00.00,0:00:01.50,Subtitle0", content)
+            self.assertIn("Dialogue: 1,0:00:00.00,0:00:01.50,Subtitle0", content)
+            self.assertIn("Dialogue: 0,0:00:00.50,0:00:02.00,Subtitle1", content)
             self.assertIn("Top text", content)
             self.assertIn("Bottom text", content)
 
@@ -347,6 +550,27 @@ class VideoExportServiceTests(unittest.TestCase):
                     self.assertEqual((video["width"], video["height"]), (854, 480))
 
     @unittest.skipUnless(__import__("shutil").which("ffmpeg"), "FFmpeg unavailable")
+    def test_export_copies_to_destination_without_hard_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory, "source.mp4")
+            output = Path(directory, "output.mp4")
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                "testsrc=size=160x120:rate=12", "-t", "0.5", "-c:v", "libx264",
+                "-pix_fmt", "yuv420p", str(source),
+            ], check=True, capture_output=True)
+
+            with patch("app.services.video_export.os.link", side_effect=AssertionError("os.link must not be used")):
+                clip = Clip(0, 400, 1, (Subtitle(0, 300, "Cross-partition subtitle"),))
+                result = export_clip(source, clip, output, quality="480p")
+
+            self.assertEqual(result, output)
+            self.assertGreater(output.stat().st_size, 0)
+            subprocess.run(["ffprobe", "-v", "error", "-show_streams", str(output)],
+                           check=True, capture_output=True)
+
+
+    @unittest.skipUnless(__import__("shutil").which("ffmpeg"), "FFmpeg unavailable")
     def test_ffmpeg_exports_clip_with_audio_and_does_not_overwrite(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory, "source.mp4")
@@ -374,6 +598,13 @@ class VideoExportServiceTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 export_clip(source, Clip(300, 1200, 1), output)
             self.assertFalse(list(Path(directory).glob("*.partial.mp4")))
+
+            output.write_bytes(b"previous export")
+            result = export_clip(source, Clip(300, 1200, 1), output, overwrite=True)
+            self.assertEqual(result, output)
+            self.assertGreater(output.stat().st_size, len(b"previous export"))
+            subprocess.run(["ffprobe", "-v", "error", "-show_streams", str(output)],
+                           check=True, capture_output=True)
 
             subtitled_output = Path(directory, "clip-with-subtitles.mp4")
             subtitled_clip = Clip(300, 1200, 1, (Subtitle(100, 800, "A visible subtitle"),), 36, "top")
@@ -433,6 +664,32 @@ class VideoViewInteractionTests(unittest.TestCase):
         self.assertAlmostEqual(changed[-1][2], 0.3)
         self.assertAlmostEqual(changed[-1][3], 0.4)
         self.assertAlmostEqual(changed[-1][4], 0.4)
+
+    def test_stacked_video_views_fill_their_output_rectangles_without_a_gap(self):
+        from app.ui.video_player import VideoDisplayWidget
+
+        widget = VideoDisplayWidget(minimum_size=(0, 0))
+        widget.resize(90, 160)
+        image = QImage(200, 100, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.red)
+        for y in range(50, 100):
+            for x in range(200):
+                image.setPixelColor(x, y, Qt.GlobalColor.blue)
+        widget.frame_image = image
+        widget.set_video_views((
+            VideoView(0, 0, 1, 0.5, 0, 0, 1, 0.5),
+            VideoView(0, 0.5, 1, 0.5, 0, 0.5, 1, 0.5),
+        ))
+        widget.show()
+        self.app.processEvents()
+        rendered = QImage(widget.size(), QImage.Format.Format_RGB32)
+        rendered.fill(Qt.GlobalColor.black)
+        painter = QPainter(rendered)
+        widget.render(painter, QPointF(0, 0).toPoint())
+        painter.end()
+
+        self.assertEqual(rendered.pixelColor(45, 79), Qt.GlobalColor.red)
+        self.assertEqual(rendered.pixelColor(45, 80), Qt.GlobalColor.blue)
         widget.close()
 
     def test_dragging_source_selection_emits_normalized_source_rectangle(self):
@@ -726,6 +983,27 @@ class SubtitleDialogTests(unittest.TestCase):
         widget._overlay_drag_pointer_offset = None
         widget.close()
 
+    def test_subtitle_editor_adjustment_sliders_ignore_wheel_events(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        dialog = SubtitleDialog(clip=Clip(0, 2000, 1))
+        slider = dialog.zoom_slider
+        slider.setValue(175)
+        event = QWheelEvent(
+            QPointF(5, 5), QPointF(5, 5), QPoint(0, 0), QPoint(0, 120),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase, False,
+        )
+
+        slider.wheelEvent(event)
+
+        self.assertEqual(slider.value(), 175)
+        self.assertFalse(event.isAccepted())
+        self.assertIsInstance(dialog.subtitle_x_slider, type(slider))
+        self.assertIsInstance(dialog.overlay_width_slider, type(slider))
+        self.assertIsInstance(dialog.view_controls[0], type(slider))
+        dialog.close()
+
     def test_editor_subtitle_style_and_general_drag_policy(self):
         from app.ui.subtitle_dialog import SubtitleDialog
 
@@ -882,6 +1160,34 @@ class SubtitleDialogTests(unittest.TestCase):
         self.assertEqual(dialog.views_combo.currentText(), "Detail")
         dialog.close()
 
+    def test_adding_a_zone_preserves_existing_zone_output_geometry(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        dialog = SubtitleDialog(clip=Clip(0, 4000, 1))
+        dialog.add_view()
+        dialog._video_view_dragged(0, 0.12, 0.2, 0.55, 0.4)
+        configured_geometry = (
+            dialog.clip.video_views[0].x,
+            dialog.clip.video_views[0].y,
+            dialog.clip.video_views[0].width,
+            dialog.clip.video_views[0].height,
+        )
+
+        dialog.add_view()
+
+        self.assertEqual(
+            (dialog.clip.video_views[0].x, dialog.clip.video_views[0].y,
+             dialog.clip.video_views[0].width, dialog.clip.video_views[0].height),
+            configured_geometry,
+        )
+        self.assertEqual(
+            (dialog.clip.video_views[1].x, dialog.clip.video_views[1].y,
+             dialog.clip.video_views[1].width, dialog.clip.video_views[1].height),
+            (0.68, 0.05, 0.27, 0.27),
+        )
+        dialog.close()
+
+
     def test_generic_zones_can_be_added_and_arranged_with_an_inset(self):
         from app.ui.subtitle_dialog import SubtitleDialog
 
@@ -898,7 +1204,12 @@ class SubtitleDialogTests(unittest.TestCase):
         self.assertEqual(len(dialog.clip.video_views), 2)
         self.assertEqual((dialog.clip.video_views[0].x, dialog.clip.video_views[0].width), (0.0, 1.0))
         self.assertEqual((dialog.clip.video_views[1].x, dialog.clip.video_views[1].width), (0.68, 0.27))
+        self.assertEqual(dialog.video_widget.video_views, dialog.clip.video_views)
         self.assertTrue(dialog.general_video_widget.composition_interaction_enabled)
+
+        dialog.composition_mode.setCurrentIndex(dialog.composition_mode.findData("solid"))
+        self.assertEqual(dialog.video_widget.composition, dialog.clip.portrait_composition)
+        self.assertEqual(dialog.video_widget.video_views, dialog.clip.video_views)
         dialog.close()
 
     def test_new_zones_start_in_source_draw_mode_and_use_a_readable_inset(self):
@@ -1142,6 +1453,163 @@ class SubtitleDialogTests(unittest.TestCase):
             pause.assert_called_once_with()
         dialog.close()
 
+    def test_reordering_subtitles_preserves_style_and_defines_export_layers(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        lower = Subtitle(0, 2000, "Lower", 24, "top", 0.5, 0.12)
+        upper = Subtitle(0, 2000, "Upper", 48, "bottom", 0.5, 0.88)
+        clip = Clip(0, 3000, 1, (lower, upper))
+        dialog = SubtitleDialog(clip.subtitles, clip=clip)
+        dialog._move_table_row(1, 0)
+        self.assertEqual(dialog.table.item(0, 2).text(), "Upper")
+        self.assertEqual(dialog.table.cellWidget(0, 3).value(), 48)
+        self.assertEqual(dialog._subtitle_custom_positions[0], (0.5, 0.88))
+        dialog._accept_if_valid()
+        self.assertEqual([item.text for item in dialog.subtitles], ["Upper", "Lower"])
+        self.assertEqual([item.font_size for item in dialog.subtitles], [48, 24])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "ordered.ass"
+            _write_clip_ass(dialog.clip, dialog.subtitles, output)
+            dialogues = [line for line in output.read_text().splitlines()
+                         if line.startswith("Dialogue:")]
+            self.assertEqual([line.split(":", 1)[1].split(",", 1)[0].strip()
+                              for line in dialogues], ["1", "0"])
+            self.assertIn("Upper", dialogues[0])
+            self.assertIn("Lower", dialogues[1])
+        dialog.close()
+
+    def test_export_filter_follows_mixed_layer_order_in_both_directions(self):
+        from app.models.video_overlay import VideoOverlay
+
+        subtitle = Subtitle(0, 1000, "Text")
+        overlay = VideoOverlay("image.png", start_ms=0, end_ms=1000)
+        for order, overlay_should_be_last in (
+            ((("overlay", 0), ("subtitle", 0)), True),
+            ((("subtitle", 0), ("overlay", 0)), False),
+        ):
+            with self.subTest(order=order):
+                clip = Clip(0, 2000, 1, (subtitle,), overlays=(overlay,), layer_order=order)
+                command = _build_export_command("ffmpeg", "source.mp4", clip, "output", layered=True)
+                graph = command[command.index("-filter_complex") + 1]
+                overlay_position = graph.index("overlay=x=W*0.800000")
+                subtitle_position = graph.index(
+                    ";[layer_base]null[layer_0]" if overlay_should_be_last
+                    else ";[layer_0]null[layer_1]"
+                )
+                if overlay_should_be_last:
+                    self.assertLess(subtitle_position, overlay_position)
+                else:
+                    self.assertLess(overlay_position, subtitle_position)
+
+    def test_mixed_layer_order_is_persisted_and_legacy_projects_keep_default(self):
+        from app.models.video_overlay import VideoOverlay
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.mp4"
+            source.touch()
+            path = Path(directory) / "project.json"
+            subtitle = Subtitle(0, 1000, "Text")
+            overlay = VideoOverlay("image.png", start_ms=0, end_ms=1000)
+            order = (("overlay", 0), ("subtitle", 0))
+            Project(str(source), (Clip(0, 2000, 1, (subtitle,), overlays=(overlay,),
+                                       layer_order=order),)).save(path)
+            self.assertEqual(Project.load(path).clips[0].layer_order, order)
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload["version"] = 7
+            payload["clips"][0].pop("layer_order")
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            legacy_clip = Project.load(path).clips[0]
+            self.assertEqual(legacy_clip.layer_order, (("subtitle", 0), ("overlay", 0)))
+
+    def test_preview_paints_image_and_text_in_the_configured_row_order(self):
+        from app.models.video_overlay import VideoOverlay
+        from app.ui.video_player import VideoDisplayWidget
+
+        with tempfile.TemporaryDirectory() as directory:
+            image_path = Path(directory) / "red.png"
+            image = QImage(100, 100, QImage.Format.Format_RGB32)
+            image.fill(Qt.GlobalColor.red)
+            self.assertTrue(image.save(str(image_path)))
+            widget = VideoDisplayWidget(minimum_size=(1, 1))
+            widget.resize(100, 100)
+            widget.set_subtitle_overlays((Subtitle(0, 1000, "TEST", 36, "center", 0.5, 0.5),), (0,))
+            widget.set_overlay_images((VideoOverlay(str(image_path), 0, 0, 1),))
+            widget.set_layer_order((("overlay", 0), ("subtitle", 0)))
+            widget.show()
+            QApplication.processEvents()
+            rendered = QImage(widget.size(), QImage.Format.Format_RGB32)
+            rendered.fill(Qt.GlobalColor.black)
+            painter = QPainter(rendered)
+            widget.render(painter, QPoint(0, 0))
+            painter.end()
+            self.assertEqual(rendered.pixelColor(50, 30), Qt.GlobalColor.red)
+            self.assertEqual(sum(rendered.pixelColor(x, y) != Qt.GlobalColor.red
+                                 for y in range(40, 55) for x in range(25, 75)), 0)
+
+            widget.set_layer_order((("subtitle", 0), ("overlay", 0)))
+            QApplication.processEvents()
+            painter = QPainter(rendered)
+            widget.render(painter, QPoint(0, 0))
+            painter.end()
+            self.assertGreater(sum(rendered.pixelColor(x, y) != Qt.GlobalColor.red
+                                   for y in range(40, 55) for x in range(25, 75)), 0)
+            widget.close()
+
+    def test_subtitle_table_rows_reorder_by_mouse_drag(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        subtitles = (
+            Subtitle(0, 2000, "First", 24, "top", 0.5, 0.12),
+            Subtitle(0, 2000, "Second", 48, "bottom", 0.5, 0.88),
+        )
+        dialog = SubtitleDialog(subtitles)
+        dialog.resize(1000, 800)
+        dialog.show()
+        QApplication.processEvents()
+
+        table = dialog.table
+        header = table.verticalHeader()
+        start = header.sectionViewportPosition(0) + header.sectionSize(0) // 2
+        end = header.sectionViewportPosition(1) + header.sectionSize(1) // 2
+        QTest.mousePress(header.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(8, start))
+        QTest.mouseMove(header.viewport(), QPoint(8, end), delay=100)
+        QTest.mouseRelease(header.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(8, end))
+        QApplication.processEvents()
+
+        self.assertEqual(table.item(0, 2).text(), "Second")
+        self.assertEqual(table.cellWidget(0, 3).value(), 48)
+        self.assertEqual(dialog._subtitle_custom_positions[0], (0.5, 0.88))
+
+        start = header.sectionViewportPosition(0) + header.sectionSize(0) // 2
+        end = header.sectionViewportPosition(1) + header.sectionSize(1) // 2
+        QTest.mousePress(header.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(8, start))
+        QTest.mouseMove(header.viewport(), QPoint(8, end), delay=100)
+        QTest.mouseRelease(header.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(8, end))
+        QApplication.processEvents()
+
+        self.assertEqual([table.item(row, 2).text() for row in range(2)], ["First", "Second"])
+        self.assertEqual([table.cellWidget(row, 3).value() for row in range(2)], [24, 48])
+        dialog.close()
+
+    def test_overlay_row_reorders_without_missing_cell_widget_crash(self):
+        from app.models.video_overlay import VideoOverlay
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        subtitle = Subtitle(500, 1500, "Subtitle row", 32, "bottom")
+        overlay = VideoOverlay("/tmp/example-overlay.png", start_ms=0, end_ms=1000)
+        clip = Clip(0, 3000, 1, (subtitle,), overlays=(overlay,))
+        dialog = SubtitleDialog(clip.subtitles, clip=clip)
+        dialog.table.removeCellWidget(1, 3)
+        dialog.table.removeCellWidget(1, 4)
+
+        dialog._move_table_row(1, 0)
+
+        self.assertEqual(dialog.table.item(0, 2).text(), "🖼 example-overlay.png")
+        self.assertEqual(dialog._overlay_rows, {0: overlay})
+        self.assertIsNone(dialog.table.cellWidget(0, 3))
+        self.assertEqual(dialog.table.cellWidget(1, 3).value(), 32)
+        dialog.close()
+
     def test_subtitle_editor_adds_edits_and_removes_rows(self):
         from app.ui.subtitle_dialog import SubtitleDialog
 
@@ -1203,6 +1671,43 @@ class ExportDialogTests(unittest.TestCase):
         self.assertEqual(args[1], [second])
         self.assertEqual(args[3], ("clip_002.mp4",))
         dialog.close()
+
+    def test_existing_export_names_require_confirmation_before_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory, "clip_001.mp4")
+            output.write_text("keep this file", encoding="utf-8")
+            dialog = ExportDialog("/tmp/source.mp4", [Clip(0, 1000, 1)])
+            dialog.folder_edit.setText(directory)
+            self.assertEqual(dialog.name_edits[0].text(), "clip_001.mp4")
+
+            with (patch("app.ui.export_dialog.QMessageBox.question",
+                        return_value=QMessageBox.StandardButton.No) as question,
+                  patch("app.ui.export_dialog.VideoExportWorker") as worker_class):
+                dialog.start_export()
+
+            question.assert_called_once()
+            worker_class.assert_not_called()
+            self.assertIsNone(dialog.worker)
+            self.assertEqual(output.read_text(encoding="utf-8"), "keep this file")
+            dialog.close()
+
+    def test_confirmed_existing_exports_are_passed_for_safe_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory, "clip_001.mp4")
+            output.write_text("old export", encoding="utf-8")
+            dialog = ExportDialog("/tmp/source.mp4", [Clip(0, 1000, 1)])
+            dialog.folder_edit.setText(directory)
+
+            with (patch("app.ui.export_dialog.QMessageBox.question",
+                        return_value=QMessageBox.StandardButton.Yes) as question,
+                  patch("app.ui.export_dialog.VideoExportWorker") as worker_class):
+                dialog.start_export()
+
+            question.assert_called_once()
+            self.assertEqual(worker_class.call_args.kwargs["overwrite"], ("clip_001.mp4",))
+            worker_class.return_value.start.assert_called_once_with()
+            self.assertEqual(output.read_text(encoding="utf-8"), "old export")
+            dialog.close()
 
     def test_default_folder_format_quality_and_names(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1341,7 +1846,7 @@ class ExportDialogTests(unittest.TestCase):
         self.assertFalse(hasattr(restored, "orientation_combo"))
         restored.close()
 
-    def test_existing_destination_gets_next_automatic_clip_number(self):
+    def test_existing_destination_name_is_preserved_for_replacement_prompt(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory, "clips")
             folder.mkdir()
@@ -1349,7 +1854,7 @@ class ExportDialogTests(unittest.TestCase):
             (folder / "clip_002.mp4").touch()
             dialog = ExportDialog(str(Path(directory, "source.mp4")), [Clip(0, 1000, 1)])
             dialog.folder_edit.setText(str(folder))
-            self.assertEqual(dialog.name_edits[0].text(), "clip_003.mp4")
+            self.assertEqual(dialog.name_edits[0].text(), "clip_001.mp4")
             dialog.close()
 
 
