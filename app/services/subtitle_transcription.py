@@ -32,6 +32,22 @@ def _ensure_pyav_compatibility(av_module=None):
     av_module.open = compatible_open
 
 
+TRANSCRIPTION_MODELS = ("tiny", "base", "small", "medium", "large-v3")
+TRANSCRIPTION_LANGUAGES = (
+    ("Auto-detect", None),
+    ("English", "en"),
+    ("French", "fr"),
+    ("Spanish", "es"),
+    ("German", "de"),
+    ("Italian", "it"),
+    ("Portuguese", "pt"),
+    ("Japanese", "ja"),
+    ("Korean", "ko"),
+    ("Chinese", "zh"),
+    ("Russian", "ru"),
+)
+
+
 class SubtitleTranscriptionWorker(QThread):
     """Reconnaît les paroles d'une vidéo dans un fil de travail Qt."""
 

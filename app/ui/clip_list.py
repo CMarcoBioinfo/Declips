@@ -24,7 +24,6 @@ class ClipList(QWidget):
     cancelEditRequested = Signal()
     previewRequested = Signal(object)
     removeRequested = Signal(object)
-    generateSubtitlesRequested = Signal(object)
     editSubtitlesRequested = Signal(object)
     editGeneralRequested = Signal(object)
 
@@ -36,7 +35,6 @@ class ClipList(QWidget):
         self.cancel_text = "Cancel editing"
         self.preview_text = "Preview clip"
         self.remove_text = "Remove clip"
-        self.generate_subtitles_text = "Generate subtitles"
         self.edit_subtitles_text = "Edit subtitles"
         self.edit_general_text = "Edit general settings"
         self.is_editing = False
@@ -44,7 +42,6 @@ class ClipList(QWidget):
         self.empty_text = "No clips"
         self.clip_label = "Clip"
         self.has_video = False
-        self.transcription_busy = False
 
         layout = QVBoxLayout(self)
         self.title_label = QLabel(self.title_text, self)
@@ -73,13 +70,9 @@ class ClipList(QWidget):
 
         self.subtitle_actions_group = QGroupBox(self)
         subtitle_actions = QHBoxLayout(self.subtitle_actions_group)
-        self.generate_subtitles_button = QPushButton(
-            self.generate_subtitles_text, self.subtitle_actions_group
-        )
         self.edit_subtitles_button = QPushButton(
             self.edit_subtitles_text, self.subtitle_actions_group
         )
-        subtitle_actions.addWidget(self.generate_subtitles_button)
         subtitle_actions.addWidget(self.edit_subtitles_button)
         layout.addWidget(self.subtitle_actions_group)
 
@@ -88,7 +81,6 @@ class ClipList(QWidget):
         self.cancel_button.clicked.connect(self.cancelEditRequested.emit)
         self.preview_button.clicked.connect(self._request_preview)
         self.remove_button.clicked.connect(self._request_remove)
-        self.generate_subtitles_button.clicked.connect(self._request_generate_subtitles)
         self.edit_subtitles_button.clicked.connect(self._request_edit_subtitles)
         self.edit_general_button.clicked.connect(self._request_edit_general)
         self.update_buttons()
@@ -180,8 +172,7 @@ class ClipList(QWidget):
         self.cancel_button.setEnabled(self.is_editing)
         self.preview_button.setEnabled(selected and self.has_video and not self.is_editing)
         self.remove_button.setEnabled(selected and not self.is_editing)
-        actions_enabled = selected and self.has_video and not self.is_editing and not self.transcription_busy
-        self.generate_subtitles_button.setEnabled(actions_enabled)
+        actions_enabled = selected and self.has_video and not self.is_editing
         self.edit_subtitles_button.setEnabled(actions_enabled)
         self.edit_general_button.setEnabled(selected and self.has_video and not self.is_editing)
         self.edit_button.setVisible(not self.is_editing)
@@ -199,10 +190,6 @@ class ClipList(QWidget):
 
     def set_video_available(self, available):
         self.has_video = bool(available)
-        self.update_buttons()
-
-    def set_transcription_busy(self, busy):
-        self.transcription_busy = bool(busy)
         self.update_buttons()
 
     def _selection_changed(self, current, previous):
@@ -234,11 +221,6 @@ class ClipList(QWidget):
         item = self.items.currentItem()
         if item is not None:
             self.removeRequested.emit(item.data(Qt.ItemDataRole.UserRole))
-
-    def _request_generate_subtitles(self):
-        item = self.items.currentItem()
-        if item is not None:
-            self.generateSubtitlesRequested.emit(item.data(Qt.ItemDataRole.UserRole))
 
     def _request_edit_subtitles(self):
         item = self.items.currentItem()

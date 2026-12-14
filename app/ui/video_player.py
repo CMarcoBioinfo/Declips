@@ -362,13 +362,51 @@ class VideoDisplayWidget(QWidget):
                 max(1, min(image.width() - left, round(image.width() * view.source_width))),
                 max(1, min(image.height() - top, round(image.height() * view.source_height))),
             )
-            target = canvas.adjusted(round(canvas.width() * view.x),
-                                     round(canvas.height() * view.y),
-                                     -round(canvas.width() * (1 - view.x - view.width)),
-                                     -round(canvas.height() * (1 - view.y - view.height)))
-            # Peint depuis la trame originale directement vers le canevas zoomé,
-            # sans réduire d'abord le crop à la résolution du widget.
-            painter.drawImage(target, image, source)
+            target = self._video_view_rect_in_canvas(canvas, view)
+            # Le fond noir visible autour de l'image indique la zone de sortie ;
+            # le média est réduit à l'intérieur sans déformation.
+            fitted = self._fit_image_rect(target, source.width(), source.height())
+            painter.drawImage(fitted, image, source)
+
+    @staticmethod
+    def _cover_source_rect(source, target):
+        """Recadre le centre de la source pour remplir la cible sans étirement."""
+        from PySide6.QtCore import QRect
+
+        if source.width() <= 0 or source.height() <= 0 or target.width() <= 0 or target.height() <= 0:
+            return QRect(source)
+        source_ratio = source.width() / source.height()
+        target_ratio = target.width() / target.height()
+        if source_ratio > target_ratio:
+            width = max(1, round(source.height() * target_ratio))
+            source.setLeft(source.left() + (source.width() - width) // 2)
+            source.setWidth(width)
+        elif source_ratio < target_ratio:
+            height = max(1, round(source.width() / target_ratio))
+            source.setTop(source.top() + (source.height() - height) // 2)
+            source.setHeight(height)
+        return source
+
+    @staticmethod
+    def _fit_image_rect(target, image_width, image_height):
+        """Centre une image dans sa zone en conservant son rapport largeur/hauteur."""
+        from PySide6.QtCore import QRect
+
+        if image_width <= 0 or image_height <= 0 or target.width() <= 0 or target.height() <= 0:
+            return QRect(target)
+        scale = min(target.width() / image_width, target.height() / image_height)
+        width = min(target.width(), max(1, round(image_width * scale)))
+        height = min(target.height(), max(1, round(image_height * scale)))
+        fitted = QRect(0, 0, width, height)
+        fitted.moveCenter(target.center())
+        return fitted
+
+    @staticmethod
+    def _video_view_rect_in_canvas(canvas, view):
+        return canvas.adjusted(round(canvas.width() * view.x),
+                               round(canvas.height() * view.y),
+                               -round(canvas.width() * (1 - view.x - view.width)),
+                               -round(canvas.height() * (1 - view.y - view.height)))
 
     def _paint_dual_region(self, painter):
         """Peint la même image dans deux régions choisies du canevas final."""
@@ -386,6 +424,7 @@ class VideoDisplayWidget(QWidget):
             source.setRect(round(image.width() * x), round(image.height() * y),
                            max(1, round(image.width() * width)),
                            max(1, round(image.height() * height)))
+            source = self._cover_source_rect(source, target)
             painter.drawImage(target, image, source)
 
     def _paint_layers(self, painter):
@@ -718,8 +757,9 @@ class VideoDisplayWidget(QWidget):
         painter.drawPath(path)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.MiddleButton and self.preview_zoom > 1:
-            self._start_preview_pan(event.position())
+        if (event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton)
+                and self.preview_zoom > 1):
+            self._start_preview_pan(event.position(), event.button())
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton:

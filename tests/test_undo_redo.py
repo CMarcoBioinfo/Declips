@@ -108,7 +108,8 @@ class UndoRedoTests(unittest.TestCase):
         self.assertEqual(len(self.window.clips), 1)
 
 
-        self.assertTrue(self.window.redo_button.isEnabled())
+        self.assertTrue(self.window.undo_button.isEnabled())
+        self.assertFalse(self.window.redo_button.isEnabled())
 
     def test_subtitle_color_is_previewed_saved_and_undoable(self):
         clip = Clip(1_000, 5_000, 1)

@@ -533,6 +533,25 @@
 </context>
 <context>
     <name>SubtitleDialog</name>
+    <message><source>Add font…</source><translation>Ajouter une police…</translation></message>
+    <message><source>Choose a font file</source><translation>Choisir un fichier de police</translation></message>
+    <message><source>Font files (*.ttf *.otf *.ttc)</source><translation>Fichiers de police (*.ttf *.otf *.ttc)</translation></message>
+    <message><source>Cannot add font</source><translation>Impossible d’ajouter la police</translation></message>
+    <message><source>Model</source><translation>Modèle</translation></message>
+    <message><source>Language</source><translation>Langue</translation></message>
+    <message><source>Larger models can be slower and use more memory.</source><translation>Les modèles plus volumineux sont plus lents et utilisent davantage de mémoire.</translation></message>
+    <message><source>Choose a language or let the model detect it.</source><translation>Choisissez une langue ou laissez le modèle la détecter.</translation></message>
+    <message><source>Auto-detect</source><translation>Détection automatique</translation></message>
+    <message><source>English</source><translation>Anglais</translation></message>
+    <message><source>French</source><translation>Français</translation></message>
+    <message><source>Spanish</source><translation>Espagnol</translation></message>
+    <message><source>German</source><translation>Allemand</translation></message>
+    <message><source>Italian</source><translation>Italien</translation></message>
+    <message><source>Portuguese</source><translation>Portugais</translation></message>
+    <message><source>Japanese</source><translation>Japonais</translation></message>
+    <message><source>Korean</source><translation>Coréen</translation></message>
+    <message><source>Chinese</source><translation>Chinois</translation></message>
+    <message><source>Russian</source><translation>Russe</translation></message>
     <message>
         <source>Subtitles</source>
         <translation>Sous-titres</translation>

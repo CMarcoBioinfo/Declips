@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Signal, Qt, QUrl, QTimer, QSize
+from PySide6.QtCore import QEvent, QSettings, Signal, Qt, QUrl, QTimer, QSize
 from PySide6.QtGui import QAction, QColor, QFontDatabase, QGuiApplication, QKeySequence, QUndoCommand, QUndoStack
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 from PySide6.QtWidgets import (
@@ -210,6 +210,9 @@ class SubtitleDialog(QDialog):
         self.undo_stack.canRedoChanged.connect(self._update_dialog_undo_actions)
         QApplication.instance().focusChanged.connect(self._update_dialog_undo_actions)
         self._update_dialog_undo_actions()
+        self.installEventFilter(self)
+        for widget in self.findChildren(QWidget):
+            widget.installEventFilter(self)
         self._undo_capture_timer = QTimer(self)
         self._undo_capture_timer.setSingleShot(True)
         self._undo_capture_timer.setInterval(180)
@@ -222,6 +225,8 @@ class SubtitleDialog(QDialog):
         self.settings = getattr(parent, "settings", None) or QSettings()
         self.default_font_size = self.settings.value("subtitles/font_size", 30, type=int)
         self.default_position = self.settings.value("subtitles/position", "bottom", type=str)
+        from app.utils.custom_fonts import load_custom_fonts
+        self._custom_font_paths = load_custom_fonts(self.settings)
         self.default_font_family = getattr(
             clip, "subtitle_font_family",
             self.settings.value("subtitles/font_family", "DejaVu Sans", type=str),
@@ -405,6 +410,7 @@ class SubtitleDialog(QDialog):
         self.font_combo.setEditable(False)
         available_fonts = sorted(QFontDatabase.families(), key=str.casefold)
         self.font_combo.addItems(available_fonts)
+        self.add_font_button = QPushButton(self.tr("Add font…"), self.subtitle_style_content)
         if self.font_combo.findText(self.default_font_family) < 0:
             self.font_combo.addItem(self.default_font_family)
         self.font_combo.setCurrentText(self.default_font_family)
@@ -415,6 +421,9 @@ class SubtitleDialog(QDialog):
         font_row = QHBoxLayout()
         font_row.addWidget(QLabel(self.tr("Font for subtitles"), self.subtitle_style_group))
         font_row.addWidget(self.font_combo, 1)
+        self.add_font_button.setParent(self.subtitle_style_group)
+        font_row.addWidget(self.add_font_button)
+        self.add_font_button.clicked.connect(self._add_custom_font)
         self.subtitle_style_group_layout.addLayout(font_row)
         self.global_color_button = QPushButton(self.subtitle_style_group)
         self.global_color_button.clicked.connect(self._choose_global_color)
@@ -428,6 +437,23 @@ class SubtitleDialog(QDialog):
         self.subtitle_style_layout.addWidget(self.subtitle_style_group)
         self.generate_button = QPushButton(self.tr("Generate subtitles"), self.subtitles_page)
         self.generate_button.setEnabled(bool(source and clip))
+        self.transcription_model_combo = NoWheelComboBox(self.subtitles_page)
+        self.transcription_model_combo.setObjectName("transcriptionModelCombo")
+        from app.services.subtitle_transcription import TRANSCRIPTION_MODELS, TRANSCRIPTION_LANGUAGES
+        for model in TRANSCRIPTION_MODELS:
+            self.transcription_model_combo.addItem(model, model)
+        saved_model = self.settings.value("subtitles/transcription_model", "small", type=str)
+        model_index = self.transcription_model_combo.findData(saved_model)
+        self.transcription_model_combo.setCurrentIndex(model_index if model_index >= 0 else 2)
+        self.transcription_language_combo = NoWheelComboBox(self.subtitles_page)
+        self.transcription_language_combo.setObjectName("transcriptionLanguageCombo")
+        for label, language_code in TRANSCRIPTION_LANGUAGES:
+            self.transcription_language_combo.addItem(self.tr(label), language_code)
+        saved_language = self.settings.value("subtitles/transcription_language", "", type=str)
+        language_index = self.transcription_language_combo.findData(saved_language or None)
+        self.transcription_language_combo.setCurrentIndex(max(0, language_index))
+        self.transcription_model_combo.setToolTip(self.tr("Larger models can be slower and use more memory."))
+        self.transcription_language_combo.setToolTip(self.tr("Choose a language or let the model detect it."))
         self.generate_button.clicked.connect(self.generate_subtitles)
         self.orientation_combo.addItem(self.tr("Portrait (vertical)"), "portrait")
         self.orientation_combo.addItem(self.tr("Landscape (horizontal)"), "landscape")
@@ -680,6 +706,13 @@ class SubtitleDialog(QDialog):
         buttons.addWidget(self.generate_button)
         buttons.addStretch(1)
         self.subtitles_layout.addLayout(buttons)
+        transcription_options = QHBoxLayout()
+        transcription_options.addWidget(QLabel(self.tr("Model"), self.subtitles_page))
+        transcription_options.addWidget(self.transcription_model_combo)
+        transcription_options.addWidget(QLabel(self.tr("Language"), self.subtitles_page))
+        transcription_options.addWidget(self.transcription_language_combo)
+        transcription_options.addStretch(1)
+        self.subtitles_layout.addLayout(transcription_options)
         self.subtitles_layout.addWidget(self.subtitle_options_tabs)
         global_size_row = QHBoxLayout()
         self.global_size_label = QLabel(self.tr("Apply size to all subtitles"), self.subtitles_page)
@@ -801,7 +834,7 @@ class SubtitleDialog(QDialog):
         slider.setValue(100)
         slider.setToolTip(self.tr(
             "Zoom preview only; does not affect exported video. Drag the empty preview area "
-            "to move it; in source-area selection, use the middle mouse button."
+            "to move it, or right-drag anywhere while zoomed; left-drag selects or edits."
         ))
         value_label = QLabel("100%", parent)
         value_label.setMinimumWidth(42)
@@ -863,6 +896,30 @@ class SubtitleDialog(QDialog):
         if self.undo_stack.canRedo():
             self.undo_stack.redo()
 
+    def eventFilter(self, watched, event):
+        """Route undo/redo keys consistently when a child widget has focus."""
+        if event.type() == QEvent.Type.KeyPress and watched.window() is self.window():
+            pressed = QKeySequence(event.keyCombination())
+            matches_undo = any(
+                shortcut.matches(pressed) == QKeySequence.SequenceMatch.ExactMatch
+                for shortcut in self.undo_action.shortcuts()
+            )
+            matches_redo = any(
+                shortcut.matches(pressed) == QKeySequence.SequenceMatch.ExactMatch
+                for shortcut in self.redo_action.shortcuts()
+            )
+            if matches_undo or matches_redo:
+                editor = self._focused_text_editor()
+                if editor is None or not (
+                    self._text_editor_has_undo(editor) if matches_undo
+                    else self._text_editor_has_redo(editor)
+                ):
+                    action = self.undo_action if matches_undo else self.redo_action
+                    if action.isEnabled():
+                        action.trigger()
+                        return True
+        return super().eventFilter(watched, event)
+
     def _is_text_editor_focused(self):
         focused = QApplication.focusWidget()
         return isinstance(focused, (QLineEdit, QPlainTextEdit)) or (
@@ -873,14 +930,18 @@ class SubtitleDialog(QDialog):
     def _snapshot_edit_state(self):
         rows = []
         for row in range(self.table.rowCount()):
+            overlay = self._overlay_rows.get(row)
+            if overlay is not None:
+                size, family, color = 0, "", "#FFFFFF"
+            else:
+                size = self.table.cellWidget(row, 3).value()
+                family = self.table.cellWidget(row, 4).currentText()
+                color = self._subtitle_row_color(self.table.cellWidget(row, 5))
             rows.append((
                 self.table.item(row, 0).text(), self.table.item(row, 1).text(),
-                self.table.item(row, 2).text(), self.table.cellWidget(row, 3).value(),
-                self.table.cellWidget(row, 4).currentText(),
-                self._subtitle_row_color(self.table.cellWidget(row, 5)),
+                self.table.item(row, 2).text(), size, family, color,
                 self._subtitle_positions[row], self._subtitle_custom_positions[row],
-                self._overlay_rows.get(row),
-                self._layer_rows[row],
+                overlay, self._layer_rows[row],
             ))
         views = tuple(self._video_views)
         clip = self.clip
@@ -1650,6 +1711,36 @@ class SubtitleDialog(QDialog):
         self._save_overlay_rows()
         self._record_structural_edit("Remove overlay")
 
+    def _add_custom_font(self):
+        """Importe une police pour l’aperçu et la conserve pour l’export FFmpeg."""
+        filename, _selected_filter = QFileDialog.getOpenFileName(
+            self, self.tr("Choose a font file"), "",
+            self.tr("Font files (*.ttf *.otf *.ttc)"),
+        )
+        if not filename:
+            return
+        try:
+            from app.utils.custom_fonts import import_font_file
+            destination, families = import_font_file(filename)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, self.tr("Cannot add font"), str(error))
+            return
+        paths = list(self._custom_font_paths)
+        if str(destination) not in paths:
+            paths.append(str(destination))
+            self._custom_font_paths = paths
+            self.settings.setValue("subtitles/custom_font_paths", paths)
+        for family in families:
+            if self.font_combo.findText(family) < 0:
+                self.font_combo.addItem(family)
+            for row in range(self.table.rowCount()):
+                combo = self.table.cellWidget(row, 4)
+                if combo.findText(family) < 0:
+                    combo.addItem(family)
+        if families:
+            self.font_combo.setCurrentText(families[0])
+        self._refresh_preview()
+
     def _font_changed(self, family):
         family = family.strip() or "DejaVu Sans"
         self.default_font_family = family
@@ -1669,9 +1760,17 @@ class SubtitleDialog(QDialog):
         if not self.source or self.clip is None or self.transcription_worker is not None:
             return
         from app.services.subtitle_transcription import SubtitleTranscriptionWorker
+        model = self.transcription_model_combo.currentData()
+        language = self.transcription_language_combo.currentData()
+        self.settings.setValue("subtitles/transcription_model", model)
+        self.settings.setValue("subtitles/transcription_language", language or "")
         self.generate_button.setEnabled(False)
+        self.transcription_model_combo.setEnabled(False)
+        self.transcription_language_combo.setEnabled(False)
         self.generate_button.setText(self.tr("Transcribing subtitles…"))
-        self.transcription_worker = SubtitleTranscriptionWorker(self.source, self.clip, parent=self)
+        self.transcription_worker = SubtitleTranscriptionWorker(
+            self.source, self.clip, model_size=model, language=language, parent=self
+        )
         self.transcription_worker.succeeded.connect(self._transcription_succeeded)
         self.transcription_worker.failed.connect(self._transcription_failed)
         self.transcription_worker.finished.connect(self._transcription_finished)
@@ -1701,6 +1800,8 @@ class SubtitleDialog(QDialog):
     def _transcription_finished(self):
         self.transcription_worker = None
         self.generate_button.setEnabled(True)
+        self.transcription_model_combo.setEnabled(True)
+        self.transcription_language_combo.setEnabled(True)
         self.generate_button.setText(self.tr("Generate subtitles"))
 
     def _composition_changed(self, *_args):
@@ -1886,7 +1987,11 @@ class SubtitleDialog(QDialog):
         self.video_widget.common_subtitle_x = self.subtitle_x_slider.value() / 100
         self.video_widget.common_subtitle_y = self.subtitle_y_slider.value() / 100
         self.video_widget.common_subtitle_position_enabled = self._default_position_changed
-        self.video_widget.set_subtitle_overlays(self.subtitles)
+        preview_subtitles = tuple(
+            item for item in self.subtitles
+            if item.end_ms > 0
+        )
+        self.video_widget.set_subtitle_overlays(preview_subtitles)
         self.general_video_widget.common_subtitle_x = self.video_widget.common_subtitle_x
         self.general_video_widget.common_subtitle_y = self.video_widget.common_subtitle_y
         self.general_video_widget.common_subtitle_position_enabled = self._default_position_changed
@@ -1990,7 +2095,7 @@ class SubtitleDialog(QDialog):
             self.general_video_widget.set_layer_order(())
             self._preview_active_overlays = ()
             return
-        relative = position_ms - (self.clip.start_ms if self.clip else 0)
+        relative = max(0, position_ms - (self.clip.start_ms if self.clip else 0))
         active = [(index, item) for index, item in enumerate(self.subtitles)
                   if item.start_ms <= relative < item.end_ms]
         active_subtitles = [item for _index, item in active]

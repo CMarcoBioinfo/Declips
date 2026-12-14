@@ -123,9 +123,10 @@ class VideoExportServiceTests(unittest.TestCase):
         graph = command[command.index("-filter_complex") + 1]
         self.assertIn("split=2[source_0][source_1]", graph)
         self.assertIn("[source_0]crop=iw*0.500000:ih*0.400000:iw*0.100000:ih*0.200000", graph)
-        self.assertIn("scale=540:1920:flags=bicubic,setsar=1[view_0]", graph)
-        self.assertNotIn("force_original_aspect_ratio", graph)
-        self.assertNotIn("pad=540:1920", graph)
+        self.assertIn("scale=540:1920:force_original_aspect_ratio=decrease:flags=bicubic", graph)
+        self.assertIn("pad=540:1920:(ow-iw)/2:(oh-ih)/2:color=black", graph)
+        self.assertIn("force_original_aspect_ratio=decrease", graph)
+        self.assertIn("pad=540:1920:(ow-iw)/2:(oh-ih)/2:color=black", graph)
         self.assertIn("overlay=x=W*0.500000:y=H*0.000000", graph)
         self.assertIn("color=c=black:s=1080x1920", graph)
 
@@ -159,11 +160,11 @@ class VideoExportServiceTests(unittest.TestCase):
         front_to_back = (("subtitle", 0), ("overlay", 0),
                          ("subtitle", 1), ("overlay", 1))
         for order, expected in (
-            (front_to_back, ("[layer_base][2:v]", "[layer_0]null[layer_1]",
-                             "[layer_1][1:v]", "[layer_2]null[layer_3]")),
+            (front_to_back, ("[layer_base][overlay_3]", "[layer_0]null[layer_1]",
+                             "[layer_1][overlay_1]", "[layer_2]null[layer_3]")),
             (tuple(reversed(front_to_back)), ("[layer_base]null[layer_0]",
-                                              "[layer_0][1:v]", "[layer_1]null[layer_2]",
-                                              "[layer_2][2:v]")),
+                                              "[layer_0][overlay_2]", "[layer_1]null[layer_2]",
+                                              "[layer_2][overlay_0]")),
         ):
             with self.subTest(order=order):
                 clip = Clip(
@@ -192,10 +193,10 @@ class VideoExportServiceTests(unittest.TestCase):
         command = _build_export_command("ffmpeg", "source.mp4", clip, "out")
         graph = command[command.index("-filter_complex") + 1]
         self.assertIn("split=2[camera_src][game_src]", graph)
-        self.assertIn("scale=1080:960:flags=bicubic[camera]", graph)
-        self.assertIn("scale=1080:960:flags=bicubic[game]", graph)
+        self.assertIn("scale=1080:960:force_original_aspect_ratio=increase:flags=bicubic,crop=1080:960[camera]", graph)
+        self.assertIn("scale=1080:960:force_original_aspect_ratio=increase:flags=bicubic,crop=1080:960[game]", graph)
         self.assertIn("vstack=inputs=2,setsar=1[video_base]", graph)
-        self.assertNotIn("force_original_aspect_ratio", graph)
+        self.assertIn("force_original_aspect_ratio=increase:flags=bicubic,crop=1080:960", graph)
         self.assertNotIn("pad=1080:960", graph)
         self.assertIn("[1:v]setpts=PTS-STARTPTS", graph)
         self.assertIn("overlay=x=W*0.750000-w/2", graph)
@@ -291,13 +292,14 @@ class VideoExportServiceTests(unittest.TestCase):
         )
 
         widget.wheelEvent(wheel)
+        press_position = QPointF(200, 150)
         press = QMouseEvent(
-            QEvent.Type.MouseButtonPress, QPointF(200, 150),
+            QEvent.Type.MouseButtonPress, press_position, press_position, press_position,
             Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
             Qt.KeyboardModifier.NoModifier,
         )
         release = QMouseEvent(
-            QEvent.Type.MouseButtonRelease, QPointF(200, 150),
+            QEvent.Type.MouseButtonRelease, press_position, press_position, press_position,
             Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton,
             Qt.KeyboardModifier.NoModifier,
         )
@@ -331,9 +333,11 @@ class VideoExportServiceTests(unittest.TestCase):
         widget.set_preview_zoom(2)
         start = QPointF(200, 150)
         widget._start_preview_pan(start)
+        move_position = QPointF(230, 170)
         move = QMouseEvent(
-            QEvent.Type.MouseMove, QPointF(230, 170), Qt.MouseButton.NoButton,
-            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            QEvent.Type.MouseMove, move_position, move_position, move_position,
+            Qt.MouseButton.NoButton, Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
         )
         widget.mouseMoveEvent(move)
 
@@ -665,7 +669,34 @@ class VideoViewInteractionTests(unittest.TestCase):
         self.assertAlmostEqual(changed[-1][3], 0.4)
         self.assertAlmostEqual(changed[-1][4], 0.4)
 
-    def test_stacked_video_views_fill_their_output_rectangles_without_a_gap(self):
+    def test_right_mouse_drag_pans_zoomed_preview(self):
+        from app.ui.video_player import VideoDisplayWidget
+
+        widget = VideoDisplayWidget(minimum_size=(0, 0))
+        widget.resize(400, 300)
+        widget.set_preview_zoom(2)
+        start = QPointF(200, 150)
+        self._mouse_event(widget, QEvent.Type.MouseButtonPress, start,
+                          Qt.MouseButton.RightButton, Qt.MouseButton.RightButton)
+        self._mouse_event(widget, QEvent.Type.MouseMove, QPointF(230, 170),
+                          Qt.MouseButton.NoButton, Qt.MouseButton.RightButton)
+        self._mouse_event(widget, QEvent.Type.MouseButtonRelease, QPointF(230, 170),
+                          Qt.MouseButton.RightButton, Qt.MouseButton.NoButton)
+
+        self.assertEqual(widget.preview_pan, QPointF(30, 20))
+        self.assertEqual(widget._preview_position(QPointF(230, 170)), start)
+        widget.close()
+
+    def test_view_preview_fits_crop_inside_destination_without_distortion(self):
+        from app.ui.video_player import VideoDisplayWidget
+
+        fitted = VideoDisplayWidget._fit_image_rect(QRect(10, 20, 200, 100), 100, 100)
+        self.assertEqual(fitted, QRect(60, 20, 100, 100))
+        self.assertEqual(fitted.width() / fitted.height(), 1)
+        source = VideoDisplayWidget._cover_source_rect(QRect(0, 0, 200, 100), QRect(0, 0, 100, 100))
+        self.assertEqual(source, QRect(50, 0, 100, 100))
+
+    def test_stacked_video_views_preserve_source_ratio_in_their_output_rectangles(self):
         from app.ui.video_player import VideoDisplayWidget
 
         widget = VideoDisplayWidget(minimum_size=(0, 0))
@@ -688,8 +719,10 @@ class VideoViewInteractionTests(unittest.TestCase):
         widget.render(painter, QPointF(0, 0).toPoint())
         painter.end()
 
-        self.assertEqual(rendered.pixelColor(45, 79), Qt.GlobalColor.red)
-        self.assertEqual(rendered.pixelColor(45, 80), Qt.GlobalColor.blue)
+        self.assertEqual(rendered.pixelColor(45, 10), Qt.GlobalColor.black)
+        self.assertEqual(rendered.pixelColor(45, 40), Qt.GlobalColor.red)
+        self.assertEqual(rendered.pixelColor(45, 90), Qt.GlobalColor.black)
+        self.assertEqual(rendered.pixelColor(45, 120), Qt.GlobalColor.blue)
         widget.close()
 
     def test_dragging_source_selection_emits_normalized_source_rectangle(self):
@@ -1002,6 +1035,85 @@ class SubtitleDialogTests(unittest.TestCase):
         self.assertIsInstance(dialog.subtitle_x_slider, type(slider))
         self.assertIsInstance(dialog.overlay_width_slider, type(slider))
         self.assertIsInstance(dialog.view_controls[0], type(slider))
+        dialog.close()
+
+    def test_imported_fonts_are_persisted_and_passed_to_ffmpeg_libass(self):
+        from app.utils.custom_fonts import import_font_file
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "font.ttf"
+            source.write_bytes(b"font bytes")
+            families = ("Example Imported Font",)
+            with patch("app.utils.custom_fonts.custom_font_directory", return_value=Path(directory)), \
+                    patch("app.utils.custom_fonts.QFontDatabase.addApplicationFont", return_value=1), \
+                    patch("app.utils.custom_fonts.QFontDatabase.applicationFontFamilies", return_value=families):
+                path, loaded_families = import_font_file(source)
+            self.assertEqual(path, Path(directory) / source.name)
+            self.assertEqual(loaded_families, families)
+
+        from app.services.video_export import export_clip
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.mp4"
+            output = Path(directory) / "output.mp4"
+            source.touch()
+            fake_command = []
+
+            def build_command(_ffmpeg, _source, _clip, temporary, *_args, **_kwargs):
+                command = ["ffmpeg", "-filter_complex", "[0:v]null[vout]", str(temporary)]
+                fake_command[:] = command
+                return command
+
+            with (
+                patch("app.services.video_export.ffmpeg_path", return_value="ffmpeg"),
+                patch("app.services.video_export._build_export_command", side_effect=build_command),
+                patch("app.utils.custom_fonts.custom_font_directory", return_value=Path(directory)),
+                patch("app.services.video_export._write_clip_ass"),
+                patch("pathlib.Path.read_text", return_value="ASS contents") as read_text,
+                patch("app.services.video_export.subprocess.Popen") as popen,
+            ):
+                process = Mock()
+                process.stdout = Mock()
+                process.stdout.__iter__ = lambda _self: iter(())
+                process.wait.return_value = 0
+                process.returncode = 0
+                process.poll.return_value = 0
+
+                def run_ffmpeg(command, **_kwargs):
+                    Path(command[-1]).write_bytes(b"video")
+                    return process
+
+                popen.side_effect = run_ffmpeg
+                read_text.return_value = "ASS contents"
+                export_clip(
+                    source, Clip(0, 1000, 1, (Subtitle(0, 1000, "Caption"),)), output,
+                    quality="480p",
+                )
+            command = popen.call_args.args[0]
+            graph = command[command.index("-filter_complex") + 1]
+            self.assertIn(":fontsdir='", graph)
+
+    def test_transcription_model_and_language_controls_are_remembered_and_used(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+        from app.services.subtitle_transcription import SubtitleTranscriptionWorker
+
+        dialog = SubtitleDialog(clip=Clip(0, 2000, 1), source="video.mp4")
+        self.assertEqual(dialog.generate_button.text(), "Generate subtitles")
+        self.assertTrue(dialog.generate_button.isEnabled())
+        dialog.transcription_model_combo.setCurrentIndex(
+            dialog.transcription_model_combo.findData("base")
+        )
+        dialog.transcription_language_combo.setCurrentIndex(
+            dialog.transcription_language_combo.findData("fr")
+        )
+        with patch.object(SubtitleTranscriptionWorker, "start"):
+            dialog.generate_subtitles()
+
+        self.assertEqual(dialog.transcription_worker.model_size, "base")
+        self.assertEqual(dialog.transcription_worker.language, "fr")
+        self.assertEqual(self.settings.value("subtitles/transcription_model"), "base")
+        self.assertEqual(self.settings.value("subtitles/transcription_language"), "fr")
+        dialog._transcription_finished()
         dialog.close()
 
     def test_editor_subtitle_style_and_general_drag_policy(self):
@@ -1349,11 +1461,11 @@ class SubtitleDialogTests(unittest.TestCase):
         first = Subtitle(1000, 2500, "First", 30, "bottom")
         second = Subtitle(1000, 2500, "Second", 30, "bottom")
         dialog = SubtitleDialog((first, second), clip=Clip(0, 4000, 1, (first, second)))
-        self.assertEqual(dialog.table.columnCount(), 5)
+        self.assertEqual(dialog.table.columnCount(), 6)
         self.assertEqual([dialog.table.horizontalHeaderItem(column).text()
                           for column in range(dialog.table.columnCount())],
                          ["Start (HH:MM:SS.mmm)", "End (HH:MM:SS.mmm)",
-                          "Subtitle text", "Size", "Font"])
+                          "Subtitle text", "Size", "Font", "Color"])
         self.assertEqual(dialog.table.cellWidget(0, 3).value(), 30)
         self.assertEqual(dialog.table.cellWidget(1, 3).value(), 30)
         dialog.table.setCurrentCell(0, 2)
@@ -1378,7 +1490,7 @@ class SubtitleDialogTests(unittest.TestCase):
         preset = dialog.position_preset_combo
         preset.setCurrentIndex(preset.findText("Top right"))
         self.assertEqual((dialog.subtitle_x_slider.value(), dialog.subtitle_y_slider.value()), (88, 12))
-        self.assertEqual(dialog.table.columnCount(), 5)
+        self.assertEqual(dialog.table.columnCount(), 6)
         dialog._accept_if_valid()
         self.assertEqual((dialog.subtitles[0].position_x, dialog.subtitles[0].position_y), (0.88, 0.12))
         self.assertEqual(dialog.subtitles[0].position, "bottom")
@@ -1628,8 +1740,8 @@ class SubtitleDialogTests(unittest.TestCase):
         dialog.table.item(1, 2).setText("Added")
         dialog._accept_if_valid()
         self.assertEqual(dialog.subtitles, (
-            Subtitle(1000, 2500, "Corrected", 36, "top", 0.5, 0.12, "DejaVu Sans"),
-            Subtitle(2500, 4500, "Added", 36, "top", 0.5, 0.12, "DejaVu Sans"),
+            Subtitle(1000, 2500, "Corrected", 36, "top", 0.5, 0.12, "DejaVu Sans", "#FFFFFF"),
+            Subtitle(2500, 4500, "Added", 36, "top", 0.5, 0.12, "DejaVu Sans", "#FFFFFF"),
         ))
         dialog.close()
 

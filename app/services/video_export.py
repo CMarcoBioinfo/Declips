@@ -256,9 +256,11 @@ def _build_export_command(ffmpeg, source, clip, temporary, video_format="mp4_h26
         filter_graph = (
             f"[0:v]split=2[camera_src][game_src];"
             f"[camera_src]crop=iw*{cw:.6f}:ih*{ch:.6f}:iw*{cx:.6f}:ih*{cy:.6f},"
-            f"scale={width}:{output_height // 2}:flags=bicubic[camera];"
+            f"scale={width}:{output_height // 2}:force_original_aspect_ratio=increase:flags=bicubic,"
+            f"crop={width}:{output_height // 2}[camera];"
             f"[game_src]crop=iw*{gw:.6f}:ih*{gh:.6f}:iw*{gx:.6f}:ih*{gy:.6f},"
-            f"scale={width}:{output_height // 2}:flags=bicubic[game];"
+            f"scale={width}:{output_height // 2}:force_original_aspect_ratio=increase:flags=bicubic,"
+            f"crop={width}:{output_height // 2}[game];"
             f"[camera][game]vstack=inputs=2,setsar=1[vout]"
         )
     if getattr(clip, "dual_region", False) and not getattr(clip, "video_views", ()):
@@ -276,7 +278,8 @@ def _build_export_command(ffmpeg, source, clip, temporary, video_format="mp4_h26
             branches.append(
                 f"[source_{index}]crop=iw*{view.source_width:.6f}:ih*{view.source_height:.6f}:"
                 f"iw*{view.source_x:.6f}:ih*{view.source_y:.6f},"
-                f"scale={target_width}:{target_height}:flags=bicubic,setsar=1[{label}]"
+                f"scale={target_width}:{target_height}:force_original_aspect_ratio=decrease:flags=bicubic,"
+                f"setsar=1,pad={target_width}:{target_height}:(ow-iw)/2:(oh-ih)/2:color=black[{label}]"
             )
         layers = [f"color=c=black:s={width}x{output_height}[views_bg]"]
         current = "views_bg"
@@ -409,6 +412,10 @@ def export_clip(source, clip, destination, progress_callback=None, cancel_event=
                         font_family=getattr(clip, "subtitle_font_family", "DejaVu Sans"))
         if subtitle_file.read_text(encoding="utf-8").strip():
             escaped = str(subtitle_file).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace(",", "\\,")
+            from app.utils.custom_fonts import custom_font_directory
+            fonts_dir = custom_font_directory()
+            escaped_fonts_dir = str(fonts_dir).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace(",", "\\,")
+            font_option = f":fontsdir='{escaped_fonts_dir}'"
             filter_index = command.index("-filter_complex") + 1
             filter_graph = command[filter_index]
             if layered:
@@ -433,11 +440,11 @@ def export_clip(source, clip, destination, progress_callback=None, cancel_event=
                     previous = "layer_base" if layer_index == 0 else f"layer_{layer_index - 1}"
                     filter_graph = filter_graph.replace(
                         f";[{previous}]null[layer_{layer_index}]",
-                        f";[{previous}]subtitles=filename='{escaped_layer}'[layer_{layer_index}]",
+                        f";[{previous}]subtitles=filename='{escaped_layer}'{font_option}[layer_{layer_index}]",
                     )
             else:
                 filter_graph = filter_graph.replace("[vout]", "[caption_input]")
-                filter_graph += f";[caption_input]subtitles=filename='{escaped}'[vout]"
+                filter_graph += f";[caption_input]subtitles=filename='{escaped}'{font_option}[vout]"
             command[filter_index] = filter_graph
     process = None
     try:

@@ -212,7 +212,8 @@ class ClipWindowTests(unittest.TestCase):
             dialog.orientation_combo.currentData.return_value = "portrait"
             dialog.subtitles = (Subtitle(100, 900, "Edited", 48, "center"),)
             window.clip_list.items.setCurrentRow(0)
-            self.assertTrue(window.clip_list.generate_subtitles_button.isEnabled())
+            self.assertFalse(hasattr(window.clip_list, "generate_subtitles_button"))
+            self.assertTrue(window.clip_list.edit_subtitles_button.isEnabled())
             self.assertEqual(window.clip_list.edit_subtitles_button.text(), "Edit subtitles")
             window.clip_list.edit_subtitles_button.click()
             dialog_class.assert_called_once_with(

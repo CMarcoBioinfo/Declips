@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, QTranslator, Qt
+from PySide6.QtCore import QEvent, QSettings, QTranslator, Qt
 from PySide6.QtGui import QAction, QKeySequence, QUndoCommand, QUndoStack
 from PySide6.QtWidgets import (
     QApplication,
@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
 from app.models.clip import Clip
 from app.models.project import Project
 from app.models.subtitle import Subtitle
-from app.services.subtitle_transcription import SubtitleTranscriptionWorker
 from app.models.video_info import VideoInfo
 from app.services.video_probe import VideoProbeWorker
 from app.ui.export_dialog import ExportDialog
@@ -79,9 +78,6 @@ class MainWindow(QWidget):
         self.probe_running = False
         self.probe_worker = None
         self.video_info_label = QLabel()
-        self.subtitles_label = QLabel()
-        self.transcription_worker = None
-        self.transcribing_clip = None
         self.open_video_button = QPushButton()
         self.twitch_download_button = QPushButton()
         self.open_project_button = QPushButton()
@@ -140,7 +136,6 @@ class MainWindow(QWidget):
         layout.addLayout(project_buttons)
         layout.addWidget(self.video_path_label)
         layout.addWidget(self.video_info_label)
-        layout.addWidget(self.subtitles_label)
         workspace = QHBoxLayout()
         workspace.addWidget(self.video_player, 2)
         right_panel = QVBoxLayout()
@@ -161,7 +156,6 @@ class MainWindow(QWidget):
         self.clip_list.cancelEditRequested.connect(self.cancel_clip_edit)
         self.clip_list.previewRequested.connect(self.preview_clip)
         self.clip_list.removeRequested.connect(self.remove_clip)
-        self.clip_list.generateSubtitlesRequested.connect(self.transcribe_subtitles)
         self.clip_list.editSubtitlesRequested.connect(self.edit_subtitles)
         self.clip_list.editGeneralRequested.connect(self.edit_general)
         self.video_player.timeline.markersChanged.connect(self.update_clip_add_state)
@@ -169,6 +163,9 @@ class MainWindow(QWidget):
         self._restore_preferences()
         self.update_texts()
         self._update_undo_actions()
+        self.installEventFilter(self)
+        for widget in self.findChildren(QWidget):
+            widget.installEventFilter(self)
 
     def _restore_preferences(self):
         """Restaure les réglages généraux conservés par QSettings."""
@@ -245,10 +242,8 @@ class MainWindow(QWidget):
             self.tr("Clip actions"),
             self.tr("Subtitle actions"),
         )
-        self.clip_list.generate_subtitles_button.setText(self.tr("Generate subtitles"))
         self.clip_list.edit_subtitles_button.setText(self.tr("Edit subtitles"))
         self.clip_list.edit_general_button.setText(self.tr("Edit general settings"))
-        self.clip_list.set_transcription_busy(self.transcription_worker is not None)
         self.clip_preview.set_texts(
             self.tr("Clip preview"),
             self.tr("Play / pause preview"),
@@ -463,49 +458,6 @@ class MainWindow(QWidget):
         """Ouvre directement l'onglet Général de l'éditeur du clip choisi."""
         self.edit_subtitles(clip, initial_tab=1)
 
-    def transcribe_subtitles(self, clip=None):
-        """Transcrit seulement le clip choisi et édite ses résultats."""
-        clip = clip or self._selected_clip()
-        if not self.video_path or clip is None or self.transcription_worker is not None:
-            return
-        self.transcribing_clip = clip
-        self.subtitles_label.setText(self.tr("Transcribing subtitles…"))
-        self.transcription_worker = SubtitleTranscriptionWorker(
-            self.video_path, clip, parent=self
-        )
-        self.transcription_worker.succeeded.connect(self._transcription_succeeded)
-        self.transcription_worker.failed.connect(self._transcription_failed)
-        self.transcription_worker.finished.connect(self._transcription_finished)
-        self.update_texts()
-        self.transcription_worker.start()
-
-    def _transcription_succeeded(self, rows):
-        clip = self.transcribing_clip
-        if clip not in self.clips:
-            return
-        subtitles = tuple(Subtitle(start, end, text) for start, end, text in rows)
-        updated = Clip(clip.start_ms, clip.end_ms, clip.number, subtitles,
-                       clip.subtitle_font_size, clip.subtitle_position,
-                       clip.portrait_composition, clip.landscape_composition,
-                       clip.subtitle_x, clip.subtitle_y, clip.subtitle_font_family,
-                       clip.overlays, clip.dual_region, clip.camera_region, clip.gameplay_region, clip.video_views)
-        self._replace_clip(clip, updated, self.tr("Transcribe subtitles"))
-        self.edit_subtitles(updated)
-
-    def _transcription_failed(self, error):
-        messages = {
-            "dependency_missing": self.tr("Automatic subtitles require faster-whisper. Install requirements.txt and retry."),
-            "ffmpeg_missing": self.tr("FFmpeg is required to extract audio for a clip."),
-            "no_speech": self.tr("No speech was detected in this clip."),
-        }
-        QMessageBox.warning(self, self.tr("Subtitle transcription failed"), messages.get(error, error))
-
-    def _transcription_finished(self):
-        self.transcription_worker = None
-        self.transcribing_clip = None
-        self.subtitles_label.clear()
-        self.update_texts()
-
     def _selected_clip(self):
         item = self.clip_list.items.currentItem()
         return item.data(Qt.ItemDataRole.UserRole) if item else None
@@ -566,6 +518,30 @@ class MainWindow(QWidget):
             editor.redo()
             return
         self.undo_stack.redo()
+
+    def eventFilter(self, watched, event):
+        """Route undo/redo keys consistently when a child widget has focus."""
+        if event.type() == QEvent.Type.KeyPress and watched.window() is self.window():
+            pressed = QKeySequence(event.keyCombination())
+            matches_undo = any(
+                shortcut.matches(pressed) == QKeySequence.SequenceMatch.ExactMatch
+                for shortcut in self.undo_action.shortcuts()
+            )
+            matches_redo = any(
+                shortcut.matches(pressed) == QKeySequence.SequenceMatch.ExactMatch
+                for shortcut in self.redo_action.shortcuts()
+            )
+            if matches_undo or matches_redo:
+                editor = self._focused_text_editor()
+                if editor is None or not (
+                    self._text_editor_has_undo(editor) if matches_undo
+                    else self._text_editor_has_redo(editor)
+                ):
+                    action = self.undo_action if matches_undo else self.redo_action
+                    if action.isEnabled():
+                        action.trigger()
+                        return True
+        return super().eventFilter(watched, event)
 
     def _set_clips(self, clips, selection_index=-1):
         """Restaure les clips dans le modèle et la liste visible."""
