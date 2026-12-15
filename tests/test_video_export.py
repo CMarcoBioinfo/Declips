@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSettings, QTranslator, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QTranslator, Qt
 from PySide6.QtGui import QImage, QMouseEvent, QPainter, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QHeaderView, QLineEdit, QMessageBox, QPlainTextEdit
@@ -200,6 +200,7 @@ class VideoExportServiceTests(unittest.TestCase):
         self.assertNotIn("pad=1080:960", graph)
         self.assertIn("[1:v]setpts=PTS-STARTPTS", graph)
         self.assertIn("overlay=x=W*0.750000-w/2", graph)
+        self.assertIn("scale=w=1080*0.200000:h=-1:flags=lanczos", graph)
         self.assertIn("enable='between(t,0.200,0.800)'", graph)
         self.assertEqual(command.count("-stream_loop"), 1)
 
@@ -210,6 +211,18 @@ class VideoExportServiceTests(unittest.TestCase):
             _write_clip_ass(Clip(0, 1000, 1), (subtitle,), filename)
             text = filename.read_text()
             self.assertIn("Style: Subtitle0,DejaVu Sans,30,&H00EFAB12", text)
+
+    def test_ass_export_wraps_long_subtitles_and_shrinks_to_preview_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "long.ass"
+            subtitle = Subtitle(0, 1000, "A very long subtitle " * 30, 48, "bottom")
+            _write_clip_ass(Clip(0, 1000, 1), (subtitle,), output)
+            content = output.read_text(encoding="utf-8")
+            style = next(line for line in content.splitlines() if line.startswith("Style: Subtitle0"))
+            dialogue = next(line for line in content.splitlines() if line.startswith("Dialogue:"))
+            self.assertLess(int(style.split(",")[2]), 48)
+            self.assertIn("\\N", dialogue)
+            self.assertIn("A very long subtitle", dialogue)
 
     def test_ass_export_uses_selected_font_and_multiline_text(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -646,6 +659,19 @@ class VideoViewInteractionTests(unittest.TestCase):
         self._mouse_event(widget, QEvent.Type.MouseButtonRelease, end,
                           Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
 
+    def test_overlay_preview_rect_is_centered_on_export_anchor(self):
+        from app.ui.video_player import VideoDisplayWidget
+
+        widget = VideoDisplayWidget(minimum_size=(0, 0))
+        widget.resize(900, 900)
+        overlay = VideoOverlay("badge.png", 0.75, 0.25, 0.2)
+        rect = widget._overlay_rect(overlay, QImage(200, 100, QImage.Format.Format_ARGB32))
+        canvas = widget._composition_canvas_rect()
+
+        self.assertAlmostEqual(rect.center().x(), canvas.left() + canvas.width() * overlay.x, delta=1)
+        self.assertAlmostEqual(rect.center().y(), canvas.top() + canvas.height() * overlay.y, delta=1)
+        widget.close()
+
     def test_selecting_and_dragging_view_updates_destination_geometry(self):
         from app.ui.video_player import VideoDisplayWidget
 
@@ -685,6 +711,62 @@ class VideoViewInteractionTests(unittest.TestCase):
 
         self.assertEqual(widget.preview_pan, QPointF(30, 20))
         self.assertEqual(widget._preview_position(QPointF(230, 170)), start)
+        widget.close()
+
+    def test_left_drag_moves_selected_overlay_instead_of_panning_zoom(self):
+        from app.ui.video_player import VideoDisplayWidget
+
+        widget = VideoDisplayWidget(minimum_size=(0, 0))
+        widget.resize(320, 320)
+        widget.set_preview_zoom(2)
+        overlay = VideoOverlay("badge.png", 0.5, 0.5, 0.2)
+        image = QImage(200, 100, QImage.Format.Format_ARGB32)
+        rect = widget._overlay_rect(overlay, image)
+        widget._overlay_draw_items = [(overlay, image, False)]
+        widget.overlay_drag_enabled = True
+        widget._overlay_drag_target_index = 0
+        widget._overlay_hit_rects = {0: rect}
+        widget.show()
+        self.app.processEvents()
+        changed = []
+        widget.overlayPositionChanged.connect(lambda *values: changed.append(values))
+
+        center = QPointF(widget.width() / 2, widget.height() / 2)
+        screen_start = center + (QPointF(rect.center()) - center) * widget.preview_zoom
+        self._drag(widget, screen_start, screen_start + QPointF(20, 0))
+
+        self.assertAlmostEqual(changed[-1][1], 0.55)
+        self.assertEqual(widget.preview_pan, QPointF())
+        widget.close()
+
+    def test_overlay_resize_handle_changes_width_at_any_preview_zoom(self):
+        from app.ui.video_player import VideoDisplayWidget
+
+        widget = VideoDisplayWidget(minimum_size=(0, 0))
+        widget.resize(320, 320)
+        widget.set_preview_zoom(2)
+        overlay = VideoOverlay("badge.png", 0.5, 0.5, 0.2)
+        image = QImage(200, 100, QImage.Format.Format_ARGB32)
+        rect = widget._overlay_rect(overlay, image)
+        widget._overlay_draw_items = [(overlay, image, False)]
+        widget.overlay_drag_enabled = True
+        widget._overlay_drag_target_index = 0
+        widget._overlay_hit_rects = {0: rect}
+        widget._overlay_resize_handle_rect = QRectF(
+            rect.right() - 10, rect.bottom() - 10, 20, 20
+        )
+        widget.show()
+        self.app.processEvents()
+        changed = []
+        widget.overlayWidthChanged.connect(lambda *values: changed.append(values))
+
+        center = QPointF(widget.width() / 2, widget.height() / 2)
+        handle_center = widget._overlay_resize_handle_rect.center()
+        screen_start = center + (handle_center - center) * widget.preview_zoom
+        self._drag(widget, screen_start, screen_start + QPointF(40, 0))
+
+        self.assertAlmostEqual(changed[-1][1], 0.2 + 20 / 180)
+        self.assertEqual(widget.preview_pan, QPointF())
         widget.close()
 
     def test_view_preview_fits_crop_inside_destination_without_distortion(self):
@@ -804,10 +886,15 @@ class SubtitleDialogTests(unittest.TestCase):
             key: self.settings.value(key) for key in self.settings.allKeys()
         }
         self.settings.endGroup()
+        self.previous_editor_geometry = self.settings.value("subtitle_editor/geometry")
+        self.settings.remove("subtitle_editor/geometry")
         self.settings.remove("subtitles")
         self.settings.sync()
 
     def tearDown(self):
+        self.settings.remove("subtitle_editor/geometry")
+        if self.previous_editor_geometry is not None:
+            self.settings.setValue("subtitle_editor/geometry", self.previous_editor_geometry)
         self.settings.remove("subtitles")
         for key, value in self.previous_subtitle_settings.items():
             if value is not None:
@@ -1010,8 +1097,8 @@ class SubtitleDialogTests(unittest.TestCase):
         self.assertEqual(selected, [0])
         self.assertEqual(len(moved), 1)
         self.assertEqual(moved[0][0], 0)
-        self.assertAlmostEqual(moved[0][1], (180 - 16) / 320)
-        self.assertAlmostEqual(moved[0][2], (140 - 12 - 30) / 180)
+        self.assertAlmostEqual(moved[0][1], (180 - (80 - QRect(64, 48, 64, 36).center().x())) / 320)
+        self.assertAlmostEqual(moved[0][2], (140 - (60 - QRect(64, 48, 64, 36).center().y()) - 30) / 180)
         widget._overlay_drag_index = None
         widget._overlay_drag_pointer_offset = None
         widget.close()
@@ -1116,6 +1203,36 @@ class SubtitleDialogTests(unittest.TestCase):
         dialog._transcription_finished()
         dialog.close()
 
+    def test_editor_window_buttons_and_geometry_are_restored(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        first = SubtitleDialog()
+        first.resize(700, 600)
+        first.show()
+        QApplication.processEvents()
+        first.close()
+        QApplication.processEvents()
+        saved_geometry = self.settings.value("subtitle_editor/geometry")
+        self.assertTrue(saved_geometry)
+
+        restored = SubtitleDialog()
+        flags = restored.windowFlags()
+        self.assertTrue(flags & Qt.WindowType.WindowMinimizeButtonHint)
+        self.assertTrue(flags & Qt.WindowType.WindowMaximizeButtonHint)
+        self.assertTrue(flags & Qt.WindowType.WindowCloseButtonHint)
+        self.assertTrue(restored.restoreGeometry(saved_geometry))
+        self.assertEqual(restored.size(), first.size())
+        restored.close()
+
+        maximized = SubtitleDialog()
+        maximized.showMaximized()
+        QApplication.processEvents()
+        maximized.close()
+        QApplication.processEvents()
+        restored_maximized = SubtitleDialog()
+        self.assertTrue(restored_maximized.isMaximized())
+        restored_maximized.close()
+
     def test_editor_subtitle_style_and_general_drag_policy(self):
         from app.ui.subtitle_dialog import SubtitleDialog
 
@@ -1171,7 +1288,7 @@ class SubtitleDialogTests(unittest.TestCase):
     def test_subtitle_editor_has_subtitle_and_general_tabs_without_losing_edits(self):
         from app.ui.subtitle_dialog import SubtitleDialog
 
-        subtitle = Subtitle(1000, 2500, "First")
+        subtitle = Subtitle(0, 2500, "First")
         dialog = SubtitleDialog((subtitle,), clip=Clip(0, 4000, 1, (subtitle,)))
         self.assertEqual(dialog.tabs.count(), 2)
         self.assertEqual(
@@ -1210,6 +1327,23 @@ class SubtitleDialogTests(unittest.TestCase):
         self.assertEqual(dialog.general_timeline.position, 2000)
         dialog.general_timeline.jump_seconds_combo.setCurrentIndex(1)
         self.assertEqual(dialog.subtitle_timeline.jump_seconds_combo.currentIndex(), 1)
+        dialog.close()
+
+    def test_general_view_drag_updates_the_subtitle_tab_preview(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        dialog = SubtitleDialog(clip=Clip(0, 4000, 1))
+        dialog.tabs.setCurrentWidget(dialog.general_page)
+        dialog.add_view()
+
+        dialog._video_view_dragged(0, 0.2, 0.1, 0.6, 0.8)
+
+        expected_views = dialog.clip.video_views
+        self.assertEqual(dialog.general_video_widget.video_views, expected_views)
+
+        dialog.tabs.setCurrentWidget(dialog.subtitles_page)
+
+        self.assertEqual(dialog.video_widget.video_views, expected_views)
         dialog.close()
 
     def test_general_view_controls_update_the_interactive_composition_preview(self):
@@ -1645,7 +1779,7 @@ class SubtitleDialogTests(unittest.TestCase):
             widget = VideoDisplayWidget(minimum_size=(1, 1))
             widget.resize(100, 100)
             widget.set_subtitle_overlays((Subtitle(0, 1000, "TEST", 36, "center", 0.5, 0.5),), (0,))
-            widget.set_overlay_images((VideoOverlay(str(image_path), 0, 0, 1),))
+            widget.set_overlay_images((VideoOverlay(str(image_path), 0.5, 0.5, 1),))
             widget.set_layer_order((("overlay", 0), ("subtitle", 0)))
             widget.show()
             QApplication.processEvents()

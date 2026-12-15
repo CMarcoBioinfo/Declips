@@ -5,13 +5,14 @@ import re
 import shutil
 import subprocess
 import tempfile
-import threading
 import textwrap
+import threading
 from pathlib import Path
 
 from PySide6.QtGui import QColor
 
 from app.utils.runtime_paths import executable_path
+from app.utils.subtitle_layout import layout_subtitle
 
 
 def ffmpeg_path():
@@ -146,11 +147,27 @@ def _write_clip_ass(clip, subtitles, filename, relative=True, resolution=(1080, 
         "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, "
         "Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
     ]
+    from PySide6.QtGui import QFont
+
     font_family = (font_family or getattr(clip, "subtitle_font_family", "DejaVu Sans"))
     font_family = font_family.replace("\\", "").replace(",", "")
+    laid_out_text = {}
     for index, (_start, _end, subtitle) in enumerate(prepared):
         size = max(1, round((subtitle.font_size or getattr(clip, "subtitle_font_size", 30)) * font_scale))
         position = subtitle.position or getattr(clip, "subtitle_position", "bottom")
+        horizontal_margin = max(12, width // 14)
+        text_width = max(1, round((width - 2 * horizontal_margin) *
+                                  (0.86 if subtitle.position_x is not None else 1.0)))
+        max_text_height = max(1, round((height - 2 * max(8, height // 30)) *
+                                       (0.42 if position == "center" else 0.34)))
+        layout_font = QFont(subtitle.font_family or font_family)
+        layout_font.setBold(True)
+        layout_font.setPixelSize(size)
+        wrapped_text, fitted_size, _text_height = layout_subtitle(
+            subtitle.text, layout_font, text_width, max_text_height
+        )
+        size = fitted_size
+        laid_out_text[index] = wrapped_text
         if subtitle.position_x is not None and subtitle.position_y is not None:
             alignment_value = 7
             margin_l = round(width * subtitle.position_x)
@@ -176,11 +193,7 @@ def _write_clip_ass(clip, subtitles, filename, relative=True, resolution=(1080, 
     for index, (start, end, subtitle) in enumerate(prepared):
         source_index = next((source for source, original in enumerate(subtitles)
                              if original is subtitle), index)
-        text = subtitle.text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}").replace("\r\n", "\n").replace("\n", "\\N")
-        text = "\\N".join(
-            "\\N".join(textwrap.wrap(line, width=42, break_long_words=True))
-            for line in text.splitlines()
-        )
+        text = laid_out_text[index].replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}").replace("\r\n", "\n").replace("\n", "\\N")
         if subtitle.position_x is not None and subtitle.position_y is not None:
             x = round(width * subtitle.position_x)
             y = round(height * subtitle.position_y)
@@ -314,7 +327,7 @@ def _build_export_command(ffmpeg, source, clip, temporary, video_format="mp4_h26
                     else:
                         enable = f":enable='between(t,{overlay.start_ms / 1000:.3f},{overlay.end_ms / 1000:.3f})'"
                     filter_graph += (
-                        f";[{item_index + 1}:v]setpts=PTS-STARTPTS,scale=w={width}*{overlay.width:.6f}:h=-1[overlay_{original_index}];"
+                        f";[{item_index + 1}:v]setpts=PTS-STARTPTS,scale=w={width}*{overlay.width:.6f}:h=-1:flags=lanczos[overlay_{original_index}];"
                         f"[{previous}][overlay_{original_index}]overlay=x=W*{overlay.x:.6f}-w/2:"
                         f"y=H*{overlay.y:.6f}-h/2:shortest=1{enable}[{output_label}]"
                     )
@@ -331,7 +344,7 @@ def _build_export_command(ffmpeg, source, clip, temporary, video_format="mp4_h26
                 else:
                     enable = f":enable='between(t,{overlay.start_ms / 1000:.3f},{overlay.end_ms / 1000:.3f})'"
                 filter_graph += (
-                    f";[{index + 1}:v]setpts=PTS-STARTPTS,scale=w={width}*{overlay.width:.6f}:h=-1[overlay_{index}];"
+                    f";[{index + 1}:v]setpts=PTS-STARTPTS,scale=w={width}*{overlay.width:.6f}:h=-1:flags=lanczos[overlay_{index}];"
                     f"[{source_label}][overlay_{index}]overlay="
                     f"x=W*{overlay.x:.6f}-w/2:y=H*{overlay.y:.6f}-h/2:shortest=1{enable}[{output_label}]"
                 )

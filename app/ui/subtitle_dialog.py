@@ -194,6 +194,10 @@ class SubtitleDialog(QDialog):
 
     def __init__(self, subtitles=(), parent=None, source=None, clip=None, initial_tab=0):
         super().__init__(parent)
+        self.setWindowFlags(
+            self.windowFlags() | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint | Qt.WindowType.WindowCloseButtonHint
+        )
         self.undo_stack = QUndoStack(self)
         self.undo_stack.setUndoLimit(500)
         self.undo_action = QAction(self.tr("Undo"), self)
@@ -662,6 +666,8 @@ class SubtitleDialog(QDialog):
         self.video_widget.subtitlePositionChanged.connect(self._schedule_edit_state_capture)
         self.video_widget.overlayPositionChanged.connect(self._overlay_dragged)
         self.video_widget.overlayPositionChanged.connect(self._schedule_edit_state_capture)
+        self.video_widget.overlayWidthChanged.connect(self._overlay_width_dragged)
+        self.video_widget.overlayWidthChanged.connect(self._schedule_edit_state_capture)
         self.font_combo.currentTextChanged.connect(self._font_changed)
         self.table = _SubtitleTable(self.subtitles_page)
         self.table.setColumnCount(6)
@@ -811,6 +817,7 @@ class SubtitleDialog(QDialog):
         self._position_controls_guard = False
         self._refresh_preview()
         self._update_preview_subtitle(self.player.position())
+        self.tabs.currentChanged.connect(self._refresh_tab_previews)
         self._last_edit_state = self._snapshot_edit_state()
 
         self.setWindowTitle(self.tr("Subtitle editor"))
@@ -820,6 +827,9 @@ class SubtitleDialog(QDialog):
                     max(420, min(850, available.height() - 80)))
         self.setMinimumSize(min(720, max(480, available.width())),
                             min(520, max(420, available.height())))
+        saved_geometry = self.settings.value("subtitle_editor/geometry")
+        if saved_geometry:
+            self.restoreGeometry(saved_geometry)
         if source:
             self._preview_seek_pending = True
             self.player.setSource(QUrl.fromLocalFile(str(source)))
@@ -1241,6 +1251,11 @@ class SubtitleDialog(QDialog):
         self._refresh_preview()
         self._update_zone_quality_status()
 
+    def _refresh_tab_previews(self, *_args):
+        """Synchronise les deux aperçus quand une page devient visible."""
+        self._apply_clip_visual_settings()
+        self._refresh_preview()
+
     def _apply_clip_visual_settings(self):
         if self.clip is None:
             return
@@ -1570,6 +1585,23 @@ class SubtitleDialog(QDialog):
         self._position_controls_guard = True
         self.overlay_x_slider.setValue(round(x * 100))
         self.overlay_y_slider.setValue(round(y * 100))
+        self._position_controls_guard = False
+        self._overlay_position_changed()
+
+    def _overlay_width_dragged(self, overlay_index, width):
+        items = self.video_widget._overlay_draw_items_for_current_time()
+        if not 0 <= overlay_index < len(items):
+            return
+        dragged_overlay = items[overlay_index][0]
+        row = next((row for row, overlay in self._overlay_rows.items()
+                    if overlay == dragged_overlay), -1)
+        if row < 0:
+            return
+        if self.table.currentRow() != row:
+            self.table.setCurrentCell(row, 2)
+        self.video_widget.set_overlay_drag_index(overlay_index)
+        self._position_controls_guard = True
+        self.overlay_width_slider.setValue(round(width * 100))
         self._position_controls_guard = False
         self._overlay_position_changed()
 
@@ -2128,6 +2160,7 @@ class SubtitleDialog(QDialog):
             self.video_widget.set_overlay_drag_index(overlay_index)
 
     def closeEvent(self, event):
+        self.settings.setValue("subtitle_editor/geometry", self.saveGeometry())
         if self.transcription_worker is not None and self.transcription_worker.isRunning():
             self.transcription_worker.wait()
         self.player.stop()
