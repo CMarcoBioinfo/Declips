@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QDialog,
     QFileDialog,
-    QCheckBox,
     QColorDialog,
     QDialogButtonBox,
     QComboBox,
@@ -22,6 +21,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QScrollArea,
+    QSizeGrip,
     QStyledItemDelegate,
     QHBoxLayout,
     QLabel,
@@ -31,7 +31,9 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QSplitter,
+    QStyle,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -60,6 +62,14 @@ _POSITION_PRESETS = (
 class _SubtitleTextEdit(QPlainTextEdit):
     """Éditeur multilignes : Entrée insère une ligne, Échap annule."""
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Le delegate peut afficher l'éditeur après son initialisation ; placer
+        # explicitement le curseur à la fin respecte le comportement d'édition attendu.
+        cursor = self.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        self.setTextCursor(cursor)
+
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
             self.delegate.closeEditor.emit(
@@ -81,6 +91,16 @@ class _SubtitleRowHeader(QHeaderView):
         self._press_position = None
         self._dragging_row = False
         self.setSectionsClickable(True)
+        self.setSectionsMovable(False)
+        self.setFixedWidth(34)
+        self.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setStyleSheet(
+            "QHeaderView { background: palette(window); }"
+            "QHeaderView::section { background-color: palette(window); "
+            "color: palette(text); border: 0; border-bottom: 1px solid palette(mid); "
+            "padding: 0 4px; font-weight: 600; }"
+            "QHeaderView::section:hover { background-color: palette(alternate-base); }"
+        )
 
     def mousePressEvent(self, event):
         self._pressed_row = self.logicalIndexAt(event.position().toPoint().y())
@@ -113,6 +133,24 @@ class _SubtitleRowHeader(QHeaderView):
         self._dragging_row = False
 
 
+class _SubtitleHorizontalHeader(QHeaderView):
+    """Header gardant la colonne Couleur fixe et étirant celle du texte."""
+
+    def __init__(self, parent=None):
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self._stretch_last_section_requested = False
+        # La dernière vraie colonne est la couleur, dont la largeur est fixe.
+        # Le tableau reporte donc l’espace disponible sur le texte.
+        super().setStretchLastSection(False)
+
+    def setStretchLastSection(self, stretch):
+        self._stretch_last_section_requested = bool(stretch)
+        super().setStretchLastSection(False)
+
+    def stretchLastSection(self):
+        return self._stretch_last_section_requested
+
+
 class _SubtitleTable(QTableWidget):
     """Tableau dont les lignes se réordonnent depuis leur en-tête numéroté."""
 
@@ -122,7 +160,23 @@ class _SubtitleTable(QTableWidget):
         super().__init__(0, 5, parent)
         self.row_header = _SubtitleRowHeader(self)
         self.setVerticalHeader(self.row_header)
+        self.setHorizontalHeader(_SubtitleHorizontalHeader(self))
         self.row_header.rowMoveRequested.connect(self.rowMoveRequested)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.columnCount() < 6:
+            return
+        # Garder la colonne Couleur à sa largeur choisie et utiliser l’espace
+        # libre pour la colonne la plus utile : le texte multilignes.
+        other_width = sum(
+            self.columnWidth(column)
+            for column in range(self.columnCount())
+            if column != 2 and not self.isColumnHidden(column)
+        )
+        available = max(40, self.viewport().width() - other_width)
+        if available != self.columnWidth(2):
+            self.setColumnWidth(2, available)
 
 
 class _MultilineDelegate(QStyledItemDelegate):
@@ -195,9 +249,43 @@ class SubtitleDialog(QDialog):
     def __init__(self, subtitles=(), parent=None, source=None, clip=None, initial_tab=0):
         super().__init__(parent)
         self.setWindowFlags(
-            self.windowFlags() | Qt.WindowType.WindowMinimizeButtonHint
-            | Qt.WindowType.WindowMaximizeButtonHint | Qt.WindowType.WindowCloseButtonHint
+            Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
         )
+        self._title_drag_offset = None
+        self.title_bar = QWidget(self)
+        title_layout = QHBoxLayout(self.title_bar)
+        title_layout.setContentsMargins(12, 5, 8, 5)
+        self.title_label = QLabel(self.title_bar)
+        self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.title_maximize_button = QToolButton(self.title_bar)
+        self.title_maximize_button.setObjectName("subtitleEditorMaximizeButton")
+        self.title_maximize_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_TitleBarMaxButton)
+        )
+        self.title_maximize_button.setToolTip(self.tr("Maximize"))
+        self.title_maximize_button.clicked.connect(self._toggle_maximized)
+        self.title_close_button = QToolButton(self.title_bar)
+        self.title_close_button.setObjectName("subtitleEditorCloseButton")
+        self.title_close_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_TitleBarCloseButton)
+        )
+        self.title_close_button.setToolTip(self.tr("Close"))
+        self.title_close_button.clicked.connect(self.reject)
+        title_layout.addWidget(self.title_label, 1)
+        title_layout.addWidget(self.title_maximize_button)
+        title_layout.addWidget(self.title_close_button)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.title_bar)
+        self.content_layout = QVBoxLayout()
+        layout.addLayout(self.content_layout, 1)
+        self.size_grip = QSizeGrip(self)
+        self.size_grip.setFixedSize(16, 16)
+        layout.addWidget(self.size_grip, 0, Qt.AlignmentFlag.AlignRight)
+        self.title_bar.installEventFilter(self)
+        self.title_label.installEventFilter(self)
+        self._update_title_maximize_button()
         self.undo_stack = QUndoStack(self)
         self.undo_stack.setUndoLimit(500)
         self.undo_action = QAction(self.tr("Undo"), self)
@@ -239,7 +327,6 @@ class SubtitleDialog(QDialog):
         self.default_subtitle_color = saved_color.name().upper() if saved_color.isValid() else "#FFFFFF"
         self.transcription_worker = None
         self._overlay_image = None
-        layout = QVBoxLayout(self)
         self.tabs = QTabWidget(self)
         self.subtitles_page = QWidget(self.tabs)
         self.general_page = QWidget(self.tabs)
@@ -253,7 +340,7 @@ class SubtitleDialog(QDialog):
         self.general_page_layout.addWidget(self.general_scroll)
         self.tabs.addTab(self.subtitles_page, self.tr("Subtitles"))
         self.tabs.addTab(self.general_page, self.tr("General"))
-        layout.addWidget(self.tabs, 1)
+        self.content_layout.addWidget(self.tabs, 1)
         self.tabs.setCurrentIndex(max(0, min(initial_tab, self.tabs.count() - 1)))
         self.video_widget = VideoDisplayWidget(self.subtitles_page, minimum_size=(480, 160))
         self.general_video_widget = VideoDisplayWidget(self.general_content, minimum_size=(320, 220))
@@ -272,9 +359,7 @@ class SubtitleDialog(QDialog):
         self.video_sink = QVideoSink(self)
         self.player.setAudioOutput(self.audio_output)
         self.player.setVideoSink(self.video_sink)
-        self.video_sink.videoFrameChanged.connect(self.video_widget.set_frame)
-        self.video_sink.videoFrameChanged.connect(self.general_video_widget.set_frame)
-        self.video_sink.videoFrameChanged.connect(self.source_video_widget.set_frame)
+        self.video_sink.videoFrameChanged.connect(self._set_preview_frame)
         self.video_sink.videoFrameChanged.connect(self._update_zone_quality_status)
         self.player.positionChanged.connect(self._update_preview_subtitle)
         self.video_widget.clicked.connect(self._toggle_preview)
@@ -680,8 +765,10 @@ class SubtitleDialog(QDialog):
         ))
         header = self.table.horizontalHeader()
         header.setStretchLastSection(True)
-        self.table.setColumnWidth(3, 72)
-        self.table.setColumnWidth(5, 96)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        for column, width in ((0, 150), (1, 150), (3, 72), (4, 132), (5, 128)):
+            self.table.setColumnWidth(column, width)
         self.table.setItemDelegateForColumn(2, _MultilineDelegate(self.table))
         self.table.itemChanged.connect(self._table_item_changed)
         self.table.itemChanged.connect(self._schedule_edit_state_capture)
@@ -703,6 +790,9 @@ class SubtitleDialog(QDialog):
         self.editor_splitter.addWidget(self.table)
         self.editor_splitter.setStretchFactor(0, 3)
         self.editor_splitter.setStretchFactor(1, 2)
+        # Garantir assez de hauteur pour conserver un aperçu utilisable, même
+        # lorsque la fenêtre est ouverte à sa taille minimale.
+        self.editor_splitter.setMinimumHeight(140)
         self.subtitles_layout.addWidget(self.editor_splitter, 1)
         buttons = QHBoxLayout()
         self.add_button = QPushButton(self.tr("Add subtitle"), self.subtitles_page)
@@ -736,7 +826,7 @@ class SubtitleDialog(QDialog):
         self.button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, parent=self)
         self.button_box.button(QDialogButtonBox.StandardButton.Ok).setText(self.tr("Save subtitles"))
         self.button_box.button(QDialogButtonBox.StandardButton.Cancel).setText(self.tr("Cancel"))
-        layout.addWidget(self.button_box)
+        self.content_layout.addWidget(self.button_box)
         self.add_button.clicked.connect(self.add_subtitle)
         self.remove_button.clicked.connect(self.remove_selected)
         self.apply_global_size_button.clicked.connect(self.apply_size_to_all)
@@ -821,15 +911,16 @@ class SubtitleDialog(QDialog):
         self._last_edit_state = self._snapshot_edit_state()
 
         self.setWindowTitle(self.tr("Subtitle editor"))
+        self.title_label.setText(self.windowTitle())
         screen = QGuiApplication.primaryScreen()
         available = screen.availableGeometry().size() if screen is not None else QSize(1200, 900)
-        self.resize(max(480, min(1100, available.width() - 40)),
-                    max(420, min(850, available.height() - 80)))
-        self.setMinimumSize(min(720, max(480, available.width())),
-                            min(520, max(420, available.height())))
+        initial_width = max(1, min(1100, available.width() - 40))
+        initial_height = max(1, min(850, available.height() - 80))
+        self.setMinimumSize(min(720, initial_width), min(520, initial_height))
         saved_geometry = self.settings.value("subtitle_editor/geometry")
-        if saved_geometry:
-            self.restoreGeometry(saved_geometry)
+        restored_geometry = bool(saved_geometry and self.restoreGeometry(saved_geometry))
+        if not restored_geometry:
+            self.resize(initial_width, initial_height)
         if source:
             self._preview_seek_pending = True
             self.player.setSource(QUrl.fromLocalFile(str(source)))
@@ -906,8 +997,48 @@ class SubtitleDialog(QDialog):
         if self.undo_stack.canRedo():
             self.undo_stack.redo()
 
+    def _toggle_maximized(self):
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+        self._update_title_maximize_button()
+
+    def _update_title_maximize_button(self):
+        if not hasattr(self, "title_maximize_button"):
+            return
+        maximized = self.isMaximized()
+        icon = (QStyle.StandardPixmap.SP_TitleBarNormalButton if maximized
+                else QStyle.StandardPixmap.SP_TitleBarMaxButton)
+        self.title_maximize_button.setIcon(self.style().standardIcon(icon))
+        self.title_maximize_button.setToolTip(
+            self.tr("Restore") if maximized else self.tr("Maximize")
+        )
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._update_title_maximize_button()
+        super().changeEvent(event)
+
     def eventFilter(self, watched, event):
-        """Route undo/redo keys consistently when a child widget has focus."""
+        """Handle the custom title bar and keyboard undo/redo shortcuts."""
+        if watched in (self.title_bar, self.title_label):
+            if event.type() == QEvent.Type.MouseButtonDblClick:
+                if event.button() == Qt.MouseButton.LeftButton:
+                    self._toggle_maximized()
+                    return True
+            if event.type() == QEvent.Type.MouseButtonPress:
+                if event.button() == Qt.MouseButton.LeftButton and not self.isMaximized():
+                    self._title_drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                    return True
+            if event.type() == QEvent.Type.MouseMove and self._title_drag_offset is not None:
+                if event.buttons() & Qt.MouseButton.LeftButton and not self.isMaximized():
+                    self.move(event.globalPosition().toPoint() - self._title_drag_offset)
+                    return True
+            if event.type() == QEvent.Type.MouseButtonRelease:
+                if event.button() == Qt.MouseButton.LeftButton:
+                    self._title_drag_offset = None
+                    return True
         if event.type() == QEvent.Type.KeyPress and watched.window() is self.window():
             pressed = QKeySequence(event.keyCombination())
             matches_undo = any(
@@ -1383,6 +1514,9 @@ class SubtitleDialog(QDialog):
             label.setText(f"{percent}%")
         self.general_video_widget.set_video_views(self.clip.video_views)
         self.general_video_widget.set_selected_video_view(index)
+        self.source_video_widget.set_source_region_selection(
+            self.select_source_region_button.isChecked(), index, self.clip.video_views
+        )
         self._update_zone_quality_status()
 
     def _update_view_buttons(self):
@@ -2035,6 +2169,13 @@ class SubtitleDialog(QDialog):
         self.video_widget.set_overlay_drag_enabled(True)
         self._update_preview_subtitle(self.player.position())
 
+    def _set_preview_frame(self, frame):
+        """Convertit une trame une seule fois pour les trois aperçus."""
+        image = frame.toImage() if frame.isValid() else None
+        self.video_widget.set_image(image)
+        self.general_video_widget.set_image(image)
+        self.source_video_widget.set_image(image)
+
     def _preview_media_status_changed(self, status):
         if status in (
             QMediaPlayer.MediaStatus.LoadedMedia,
@@ -2159,8 +2300,17 @@ class SubtitleDialog(QDialog):
             overlay_index = active_rows.index(selected) if selected in active_rows else -1
             self.video_widget.set_overlay_drag_index(overlay_index)
 
-    def closeEvent(self, event):
+    def _save_window_geometry(self):
+        """Mémorise la taille et l’état de la fenêtre à chaque fermeture."""
         self.settings.setValue("subtitle_editor/geometry", self.saveGeometry())
+
+    def done(self, result):
+        # accept()/reject() masquent un QDialog sans nécessairement passer par closeEvent.
+        self._save_window_geometry()
+        super().done(result)
+
+    def closeEvent(self, event):
+        self._save_window_geometry()
         if self.transcription_worker is not None and self.transcription_worker.isRunning():
             self.transcription_worker.wait()
         self.player.stop()

@@ -4,11 +4,12 @@ from pathlib import Path
 
 from PySide6.QtCore import QStandardPaths
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+    QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QProgressBar, QPushButton, QVBoxLayout,
 )
 
 from app.services.twitch_download import TwitchWorker
+from app.ui.controls import NoWheelComboBox
 
 
 class TwitchDownloadDialog(QDialog):
@@ -36,7 +37,7 @@ class TwitchDownloadDialog(QDialog):
         layout.addLayout(channel_row)
 
         self.vod_label = QLabel()
-        self.vod_combo = QComboBox()
+        self.vod_combo = NoWheelComboBox()
         self.vod_combo.setEnabled(False)
         layout.addWidget(self.vod_label)
         layout.addWidget(self.vod_combo)

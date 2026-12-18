@@ -33,6 +33,64 @@ def _ensure_pyav_compatibility(av_module=None):
 
 
 TRANSCRIPTION_MODELS = ("tiny", "base", "small", "medium", "large-v3")
+SUBTITLE_TARGET_DURATION_MS = 3_500
+SUBTITLE_MAX_DURATION_MS = 4_200
+SUBTITLE_PAUSE_MS = 600
+
+
+def _captions_from_words(words, duration_ms):
+    """Regroupe les mots horodatés en phrases courtes, alignées sur la parole."""
+    captions = []
+    current_text = ""
+    current_start = None
+    current_end = None
+
+    def flush():
+        nonlocal current_text, current_start, current_end
+        if current_text and current_start is not None and current_end is not None:
+            start_ms = max(0, round(current_start * 1000))
+            end_ms = min(duration_ms, round(current_end * 1000))
+            if start_ms < end_ms:
+                captions.append((start_ms, end_ms, current_text.strip()))
+        current_text = ""
+        current_start = None
+        current_end = None
+
+    for word in words:
+        raw_text = str(getattr(word, "word", ""))
+        try:
+            start = max(0.0, float(word.start))
+            end = min(duration_ms / 1000, float(word.end))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        token = raw_text.strip()
+        if not token or start >= end:
+            continue
+
+        gap_ms = round((start - current_end) * 1000) if current_end is not None else 0
+        elapsed_ms = round((end - current_start) * 1000) if current_start is not None else 0
+        if current_text and (gap_ms >= SUBTITLE_PAUSE_MS or elapsed_ms >= SUBTITLE_MAX_DURATION_MS):
+            flush()
+
+        if not current_text:
+            current_start = start
+            current_text = token
+        else:
+            separator = " " if raw_text[:1].isspace() else ""
+            if not separator and token[:1].isalnum() and current_text[-1:].isalnum():
+                separator = " "
+            current_text += separator + token
+        current_end = end
+
+        elapsed_ms = round((current_end - current_start) * 1000)
+        ends_sentence = token.rstrip("\"'”’)}]").endswith((".", "!", "?", "…"))
+        if ends_sentence or elapsed_ms >= SUBTITLE_TARGET_DURATION_MS:
+            flush()
+
+    flush()
+    return captions
+
+
 TRANSCRIPTION_LANGUAGES = (
     ("Auto-detect", None),
     ("English", "en"),
@@ -83,9 +141,14 @@ class SubtitleTranscriptionWorker(QThread):
             model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
             segments, _info = model.transcribe(
                 audio_path, language=self.language, vad_filter=True, beam_size=5,
+                word_timestamps=True,
             )
             results = []
             for segment in segments:
+                words = getattr(segment, "words", None)
+                if words:
+                    results.extend(_captions_from_words(words, self.clip.duration_ms))
+                    continue
                 text = segment.text.strip()
                 if text:
                     start = max(0, round(segment.start * 1000))

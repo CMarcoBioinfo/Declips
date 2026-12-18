@@ -130,6 +130,26 @@ class TwitchDownloadDialogTests(unittest.TestCase):
         self.assertTrue(dialog.download_button.isEnabled())
         self.assertEqual(dialog.vod_combo.currentData(), "123")
 
+    def test_dialog_labels_are_translated_into_french(self):
+        from PySide6.QtCore import QTranslator
+
+        translator = QTranslator(self.app)
+        translations = Path(__file__).parents[1] / "app" / "translations" / "app_fr.qm"
+        self.assertTrue(translator.load(str(translations)))
+        self.app.installTranslator(translator)
+        try:
+            dialog = TwitchDownloadDialog()
+            self.assertEqual(dialog.windowTitle(), "Télécharger une VOD Twitch")
+            self.assertEqual(dialog.channel_label.text(), "Nom ou URL de la chaîne Twitch")
+            self.assertEqual(dialog.search_button.text(), "Rechercher des VOD")
+            self.assertEqual(dialog.folder_label.text(), "Dossier de téléchargement")
+            self.assertEqual(dialog.download_button.text(), "Télécharger")
+            self.assertEqual(dialog.cancel_button.text(), "Annuler")
+            dialog.close()
+        finally:
+            self.app.removeTranslator(translator)
+
+
 
 if __name__ == "__main__":
     unittest.main()

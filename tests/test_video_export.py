@@ -11,9 +11,9 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QTranslator, Qt
-from PySide6.QtGui import QImage, QMouseEvent, QPainter, QWheelEvent
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QHeaderView, QLineEdit, QMessageBox, QPlainTextEdit
+from PySide6.QtWidgets import QApplication, QHeaderView, QMessageBox, QPlainTextEdit, QWidget
 
 from app.models.clip import Clip
 from app.models.project import Project
@@ -951,6 +951,9 @@ class SubtitleDialogTests(unittest.TestCase):
             self.assertEqual(dialog.save_composition_preset_button.text(), "Enregistrer la configuration")
             self.assertEqual(dialog.save_position_preset_button.text(), "Enregistrer la position du texte")
             self.assertEqual(dialog.table.horizontalHeaderItem(3).text(), "Taille")
+            self.assertEqual(dialog.subtitle_options_tabs.tabText(0), "Texte et style")
+            self.assertEqual(dialog.subtitle_timeline.jump_label.text(), "Saut :")
+            self.assertEqual(dialog.title_close_button.toolTip(), "Fermer")
             dialog.close()
         finally:
             self.app.removeTranslator(translator)
@@ -975,6 +978,16 @@ class SubtitleDialogTests(unittest.TestCase):
         self.assertEqual((dialog.subtitle_x_slider.value(), dialog.subtitle_y_slider.value()), (31, 67))
         dialog._delete_position_preset()
         self.assertEqual(dialog.position_preset_combo.findText("My text spot"), -1)
+        dialog.close()
+
+    def test_subtitle_size_spinbox_arrows_remain_visible_in_the_table(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        subtitle = Subtitle(0, 1000, "Readable size")
+        dialog = SubtitleDialog((subtitle,), clip=Clip(0, 2000, 1, (subtitle,)))
+        spin = dialog.table.cellWidget(0, 3)
+        self.assertEqual(dialog.table.columnWidth(3), 72)
+        self.assertIsNotNone(spin)
         dialog.close()
 
     def test_multiline_subtitle_editor_newline_escape_and_size_enter(self):
@@ -1203,6 +1216,40 @@ class SubtitleDialogTests(unittest.TestCase):
         dialog._transcription_finished()
         dialog.close()
 
+    def test_editor_can_be_minimized_while_open_is_running(self):
+        from PySide6.QtCore import QEventLoop, QTimer
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        parent = QWidget()
+        parent.show()
+        dialog = SubtitleDialog(parent=parent)
+        observed = []
+        event_loop = QEventLoop()
+
+        def minimize_then_accept():
+            dialog.showMinimized()
+            QApplication.processEvents()
+            observed.append(dialog.isMinimized())
+            dialog.accept()
+
+        def record_acceptance():
+            observed.append("accepted")
+            event_loop.quit()
+
+        dialog.accepted.connect(record_acceptance)
+        dialog.rejected.connect(lambda: observed.append("rejected"))
+        dialog.open()
+        self.assertTrue(dialog.isModal())
+        self.assertIs(dialog.parentWidget(), parent)
+        self.assertTrue(dialog.windowFlags() & Qt.WindowType.FramelessWindowHint)
+        self.assertIsNone(dialog.findChild(QWidget, "subtitleEditorMinimizeButton"))
+        QTimer.singleShot(0, minimize_then_accept)
+        QTimer.singleShot(1000, event_loop.quit)
+        event_loop.exec()
+        self.assertEqual(observed, [True, "accepted"])
+        self.assertFalse(dialog.isVisible())
+        parent.close()
+
     def test_editor_window_buttons_and_geometry_are_restored(self):
         from app.ui.subtitle_dialog import SubtitleDialog
 
@@ -1217,9 +1264,16 @@ class SubtitleDialogTests(unittest.TestCase):
 
         restored = SubtitleDialog()
         flags = restored.windowFlags()
-        self.assertTrue(flags & Qt.WindowType.WindowMinimizeButtonHint)
-        self.assertTrue(flags & Qt.WindowType.WindowMaximizeButtonHint)
-        self.assertTrue(flags & Qt.WindowType.WindowCloseButtonHint)
+        self.assertTrue(flags & Qt.WindowType.FramelessWindowHint)
+        self.assertIsNotNone(restored.findChild(QWidget, "subtitleEditorMaximizeButton"))
+        self.assertIsNotNone(restored.findChild(QWidget, "subtitleEditorCloseButton"))
+        self.assertIsNone(restored.findChild(QWidget, "subtitleEditorMinimizeButton"))
+        restored.title_maximize_button.click()
+        QApplication.processEvents()
+        self.assertTrue(restored.isMaximized())
+        restored.title_maximize_button.click()
+        QApplication.processEvents()
+        self.assertFalse(restored.isMaximized())
         self.assertTrue(restored.restoreGeometry(saved_geometry))
         self.assertEqual(restored.size(), first.size())
         restored.close()
@@ -1384,6 +1438,36 @@ class SubtitleDialogTests(unittest.TestCase):
         self.assertEqual(dialog.clip.video_views[1].source_width, 1.0)
         self.assertEqual(dialog.general_video_widget.video_views, dialog.clip.video_views)
         dialog.close()
+
+    def test_output_view_drag_does_not_change_source_preview_crop(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        original = VideoView(0.1, 0.2, 0.5, 0.4, 0.0, 0.0, 1.0, 1.0, "Original")
+        dialog = SubtitleDialog(clip=Clip(0, 4000, 1, video_views=(original,)))
+        dialog._apply_clip_visual_settings()
+        source_widget = dialog.source_video_widget
+        output_widget = dialog.general_video_widget
+
+        self.assertTrue(source_widget.source_preview_mode)
+        self.assertIsNone(source_widget.composition)
+        self.assertFalse(source_widget.dual_region)
+        self.assertEqual(source_widget.source_region_selection_index, 0)
+        dialog._video_view_dragged(0, 0.25, 0.15, 0.4, 0.7)
+
+        view = dialog.clip.video_views[0]
+        self.assertEqual(
+            (view.source_x, view.source_y, view.source_width, view.source_height),
+            (0.1, 0.2, 0.5, 0.4),
+        )
+        self.assertEqual(
+            (view.x, view.y, view.width, view.height),
+            (0.25, 0.15, 0.4, 0.7),
+        )
+        self.assertEqual(source_widget.video_views, dialog.clip.video_views)
+        self.assertEqual(source_widget.source_region_selection_index, 0)
+        self.assertEqual(output_widget.video_views, dialog.clip.video_views)
+        dialog.close()
+
 
     def test_source_rectangle_edit_and_rename_preserve_zone_placement(self):
         from app.ui.subtitle_dialog import SubtitleDialog
@@ -1767,6 +1851,33 @@ class SubtitleDialogTests(unittest.TestCase):
             legacy_clip = Project.load(path).clips[0]
             self.assertEqual(legacy_clip.layer_order, (("subtitle", 0), ("overlay", 0)))
 
+    def test_source_preview_keeps_full_frame_and_highlights_only_selected_crop(self):
+        from app.ui.video_player import VideoDisplayWidget
+
+        app = QApplication.instance() or QApplication([])
+        widget = VideoDisplayWidget(minimum_size=(0, 0))
+        widget.resize(200, 100)
+        widget.frame_image = QImage(100, 100, QImage.Format.Format_RGB32)
+        widget.frame_image.fill(Qt.GlobalColor.white)
+        widget.set_source_region_selection(True, 0, (
+            VideoView(0.1, 0.1, 0.3, 0.3, name="Selected"),
+            VideoView(0.6, 0.6, 0.3, 0.3, name="Other"),
+        ))
+        output = QImage(widget.size(), QImage.Format.Format_RGB32)
+        output.fill(Qt.GlobalColor.black)
+        painter = QPainter(output)
+        widget._paint_source_regions(painter)
+        painter.end()
+
+        # The 1:1 source is centered, un-cropped, and the other region has no tint.
+        self.assertEqual(output.pixelColor(125, 75), QColor(Qt.GlobalColor.white))
+        self.assertEqual(output.pixelColor(55, 50), QColor(Qt.GlobalColor.white))
+        self.assertEqual(output.pixelColor(60, 10), QColor(255, 205, 40))
+        widget.close()
+        widget.deleteLater()
+        app.processEvents()
+
+
     def test_preview_paints_image_and_text_in_the_configured_row_order(self):
         from app.models.video_overlay import VideoOverlay
         from app.ui.video_player import VideoDisplayWidget
@@ -1801,6 +1912,24 @@ class SubtitleDialogTests(unittest.TestCase):
                                    for y in range(40, 55) for x in range(25, 75)), 0)
             widget.close()
 
+    def test_subtitle_editor_geometry_is_saved_when_accepted_and_restored(self):
+        from app.ui.subtitle_dialog import SubtitleDialog
+
+        dialog = SubtitleDialog(clip=Clip(0, 4000, 1))
+        dialog.resize(760, 680)
+        dialog.show()
+        QApplication.processEvents()
+        expected_size = dialog.size()
+
+        dialog.accept()
+
+        self.assertTrue(self.settings.value("subtitle_editor/geometry"))
+        restored = SubtitleDialog(clip=Clip(0, 4000, 1))
+        restored.show()
+        QApplication.processEvents()
+        self.assertEqual(restored.size(), expected_size)
+        restored.close()
+
     def test_subtitle_table_rows_reorder_by_mouse_drag(self):
         from app.ui.subtitle_dialog import SubtitleDialog
 
@@ -1814,7 +1943,16 @@ class SubtitleDialogTests(unittest.TestCase):
         QApplication.processEvents()
 
         table = dialog.table
+        self.assertEqual(table.columnWidth(0), 150)
+        self.assertEqual(table.columnWidth(1), 150)
+        self.assertEqual(table.columnWidth(3), 72)
+        self.assertEqual(table.columnWidth(4), 132)
+        self.assertEqual(table.columnWidth(5), 128)
         header = table.verticalHeader()
+        self.assertEqual(header.width(), 34)
+        self.assertFalse(header.sectionsMovable())
+        self.assertEqual(header.defaultAlignment(), Qt.AlignmentFlag.AlignCenter)
+        self.assertIn("QHeaderView::section:hover", header.styleSheet())
         start = header.sectionViewportPosition(0) + header.sectionSize(0) // 2
         end = header.sectionViewportPosition(1) + header.sectionSize(1) // 2
         QTest.mousePress(header.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(8, start))
@@ -1984,6 +2122,8 @@ class ExportDialogTests(unittest.TestCase):
             self.assertEqual(dialog.windowTitle(), "Exporter les clips")
             self.assertEqual(dialog.folder_label.text(), "Dossier de destination")
             self.assertEqual(dialog.edit_clip_button.text(), "Modifier les sous-titres")
+            self.assertEqual(dialog.preview_play_button.text(), "Lire / mettre en pause l’aperçu")
+            self.assertEqual(dialog.preview_timeline.jump_label.text(), "Saut :")
             self.assertFalse(hasattr(dialog, "orientation_combo"))
             self.assertFalse(hasattr(dialog, "band_height_slider"))
             self.assertEqual(dialog.export_button.text(), "Exporter")

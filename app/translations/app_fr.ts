@@ -8,6 +8,26 @@
         <translation>Exporter les clips</translation>
     </message>
     <message>
+        <source>Play / pause preview</source>
+        <translation>Lire / mettre en pause l’aperçu</translation>
+    </message>
+    <message>
+        <source>Clip %1</source>
+        <translation>Clip %1</translation>
+    </message>
+    <message>
+        <source>Jump:</source>
+        <translation>Saut :</translation>
+    </message>
+    <message>
+        <source>Seek backward</source>
+        <translation>Reculer</translation>
+    </message>
+    <message>
+        <source>Seek forward</source>
+        <translation>Avancer</translation>
+    </message>
+    <message>
         <source>Destination folder</source>
         <translation>Dossier de destination</translation>
     </message>
@@ -177,6 +197,94 @@
     <message>
         <source>Switch interface language</source>
         <translation>Changer la langue de l’interface</translation>
+    </message>
+    <message>
+        <source>Change interface theme</source>
+        <translation>Changer le thème de l’interface</translation>
+    </message>
+    <message>
+        <source>Light</source>
+        <translation>Clair</translation>
+    </message>
+    <message>
+        <source>Dark</source>
+        <translation>Sombre</translation>
+    </message>
+    <message>
+        <source>Ocean</source>
+        <translation>Océan</translation>
+    </message>
+    <message>
+        <source>Forest</source>
+        <translation>Forêt</translation>
+    </message>
+    <message>
+        <source>Customize colors…</source>
+        <translation>Personnaliser les couleurs…</translation>
+    </message>
+    <message>
+        <source>Create a custom theme…</source>
+        <translation>Créer un thème personnalisé…</translation>
+    </message>
+    <message>
+        <source>Delete a custom theme…</source>
+        <translation>Supprimer un thème personnalisé…</translation>
+    </message>
+    <message>
+        <source>Delete custom theme</source>
+        <translation>Supprimer le thème personnalisé</translation>
+    </message>
+    <message>
+        <source>Delete the theme ‘%s’?</source>
+        <translation>Supprimer le thème « %s » ?</translation>
+    </message>
+    <message>
+        <source>Customize theme</source>
+        <translation>Personnaliser le thème</translation>
+    </message>
+    <message>
+        <source>Theme name</source>
+        <translation>Nom du thème</translation>
+    </message>
+    <message>
+        <source>e.g. My theme</source>
+        <translation>Par exemple : mon thème</translation>
+    </message>
+    <message>
+        <source>Theme name required</source>
+        <translation>Nom de thème requis</translation>
+    </message>
+    <message>
+        <source>Enter a name to save this theme.</source>
+        <translation>Saisissez un nom pour enregistrer ce thème.</translation>
+    </message>
+    <message>
+        <source>Window background</source>
+        <translation>Fond de la fenêtre</translation>
+    </message>
+    <message>
+        <source>Panels and controls</source>
+        <translation>Panneaux et contrôles</translation>
+    </message>
+    <message>
+        <source>Text</source>
+        <translation>Texte</translation>
+    </message>
+    <message>
+        <source>Secondary text</source>
+        <translation>Texte secondaire</translation>
+    </message>
+    <message>
+        <source>Accent color</source>
+        <translation>Couleur d’accentuation</translation>
+    </message>
+    <message>
+        <source>Borders</source>
+        <translation>Bordures</translation>
+    </message>
+    <message>
+        <source>Choose color</source>
+        <translation>Choisir une couleur</translation>
     </message>
     <message>
         <source>French</source>
@@ -391,8 +499,8 @@
         <translation>Enregistrer le projet</translation>
     </message>
     <message>
-        <source>Declips projects (*.declic.json *.json);;All files (*)</source>
-        <translation>Projets Declips (*.declic.json *.json);;Tous les fichiers (*)</translation>
+        <source>Declips projects (*.declips.json *.declic.json *.json);;All files (*)</source>
+        <translation>Projets Declips (*.declips.json *.declic.json *.json);;Tous les fichiers (*)</translation>
     </message>
     <message>
         <source>Open a video before saving a project.</source>
@@ -532,6 +640,32 @@
     </message>
 </context>
 <context>
+    <name>TwitchDownloadDialog</name>
+    <message><source>Download a Twitch VOD</source><translation>Télécharger une VOD Twitch</translation></message>
+    <message><source>Twitch channel name or URL</source><translation>Nom ou URL de la chaîne Twitch</translation></message>
+    <message><source>Find VODs</source><translation>Rechercher des VOD</translation></message>
+    <message><source>Available VODs</source><translation>VOD disponibles</translation></message>
+    <message><source>Download folder</source><translation>Dossier de téléchargement</translation></message>
+    <message><source>Browse…</source><translation>Parcourir…</translation></message>
+    <message><source>Only publicly accessible VODs can be downloaded; Twitch login is not configured.</source><translation>Seules les VOD accessibles publiquement peuvent être téléchargées ; aucune connexion Twitch n’est configurée.</translation></message>
+    <message><source>Download</source><translation>Télécharger</translation></message>
+    <message><source>Cancel</source><translation>Annuler</translation></message>
+    <message><source>Choose download folder</source><translation>Choisir le dossier de téléchargement</translation></message>
+    <message><source>Searching Twitch VODs…</source><translation>Recherche des VOD Twitch…</translation></message>
+    <message><source>Download failed</source><translation>Échec du téléchargement</translation></message>
+    <message><source>Choose a download folder.</source><translation>Choisissez un dossier de téléchargement.</translation></message>
+    <message><source>Preparing download…</source><translation>Préparation du téléchargement…</translation></message>
+    <message><source>Cancel download</source><translation>Annuler le téléchargement</translation></message>
+    <message><source>Found %1 VOD(s). Select one to download.</source><translation>%1 VOD trouvée(s). Sélectionnez-en une à télécharger.</translation></message>
+    <message><source>No VODs were found for this channel.</source><translation>Aucune VOD trouvée pour cette chaîne.</translation></message>
+    <message><source>Twitch operation failed: %1</source><translation>Échec de l’opération Twitch : %1</translation></message>
+    <message><source>Download cancelled.</source><translation>Téléchargement annulé.</translation></message>
+    <message><source>Download complete.</source><translation>Téléchargement terminé.</translation></message>
+    <message><source>Downloading %1 — %2%</source><translation>Téléchargement de %1 — %2 %</translation></message>
+    <message><source>Downloading %1…</source><translation>Téléchargement de %1…</translation></message>
+    <message><source>Cancelling download…</source><translation>Annulation du téléchargement…</translation></message>
+</context>
+<context>
     <name>SubtitleDialog</name>
     <message><source>Add font…</source><translation>Ajouter une police…</translation></message>
     <message><source>Choose a font file</source><translation>Choisir un fichier de police</translation></message>
@@ -552,6 +686,23 @@
     <message><source>Korean</source><translation>Coréen</translation></message>
     <message><source>Chinese</source><translation>Chinois</translation></message>
     <message><source>Russian</source><translation>Russe</translation></message>
+    <message><source>Jump:</source><translation>Saut :</translation></message>
+    <message><source>Seek backward</source><translation>Reculer</translation></message>
+    <message><source>Seek forward</source><translation>Avancer</translation></message>
+    <message><source>Maximize</source><translation>Agrandir</translation></message>
+    <message><source>Close</source><translation>Fermer</translation></message>
+    <message><source>Undo</source><translation>Annuler</translation></message>
+    <message><source>Redo</source><translation>Rétablir</translation></message>
+    <message><source>Preview zoom</source><translation>Zoom de l’aperçu</translation></message>
+    <message><source>Text &amp; style</source><translation>Texte et style</translation></message>
+    <message><source>Remove overlay</source><translation>Supprimer l’incrustation</translation></message>
+    <message><source>Select an image row, then drag it in the preview or adjust its position here.</source><translation>Sélectionnez une ligne d’image, puis faites-la glisser dans l’aperçu ou réglez sa position ici.</translation></message>
+    <message><source>Drag a row by its number on the left to change its order.</source><translation>Faites glisser une ligne par son numéro à gauche pour modifier son ordre.</translation></message>
+    <message><source>Global subtitle size</source><translation>Taille générale des sous-titres</translation></message>
+    <message><source>Apply font to all subtitles</source><translation>Appliquer la police à tous les sous-titres</translation></message>
+    <message><source>Zoom preview only; does not affect exported video. Drag the empty preview area to move it, or right-drag anywhere while zoomed; left-drag selects or edits.</source><translation>Le zoom ne concerne que l’aperçu et n’affecte pas la vidéo exportée. Faites glisser une zone vide de l’aperçu pour le déplacer, ou utilisez le bouton droit n’importe où lorsque l’image est agrandie ; le bouton gauche permet de sélectionner ou de modifier.</translation></message>
+    <message><source>Restore</source><translation>Restaurer</translation></message>
+    <message><source>Edit settings</source><translation>Modifier les réglages</translation></message>
     <message>
         <source>Subtitles</source>
         <translation>Sous-titres</translation>

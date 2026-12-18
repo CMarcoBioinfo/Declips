@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.models.clip import Clip
 from app.utils import format_milliseconds
 
 
@@ -30,7 +29,7 @@ class ClipList(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.title_text = "Clips"
-        self.edit_text = "Edit clip"
+        self.edit_text = "Edit clip boundaries"
         self.save_text = "Save changes"
         self.cancel_text = "Cancel editing"
         self.preview_text = "Preview clip"

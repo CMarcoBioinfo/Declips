@@ -1,11 +1,13 @@
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QImage, QMovie, QPainter, QPainterPath, QPen
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
     QLabel,
     QSizePolicy,
+    QStyle,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
@@ -13,6 +15,52 @@ from PySide6.QtWidgets import (
 from app.ui.controls import NoWheelComboBox
 from app.utils.subtitle_layout import layout_subtitle
 from app.ui.video_timeline import VideoTimeline
+
+
+class PlaybackSpeedItemDelegate(QStyledItemDelegate):
+    """Peint les lignes du popup avec les couleurs du thème, indépendamment du style natif."""
+
+    def __init__(self, combo, parent=None):
+        super().__init__(parent or combo.view())
+        self.combo = combo
+        self.combo._preserve_popup_delegate = True
+        self.surface_color = QColor("white")
+        self.text_color = QColor("#20242b")
+        self.accent_color = QColor("#3267d5")
+        self.highlight_text_color = QColor("white")
+
+    def set_theme_colors(self, colors):
+        self.surface_color = QColor(colors["surface"])
+        self.text_color = QColor(colors["text"])
+        self.accent_color = QColor(colors["accent"])
+        self.highlight_text_color = QColor(colors["highlight_text"])
+        self.combo.view().viewport().update()
+
+    def paint(self, painter, option, index):
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        selected = (
+            index.row() == self.combo.currentIndex()
+            or bool(option.state & QStyle.StateFlag.State_Selected)
+        )
+        active = hovered or selected
+
+        painter.save()
+        painter.fillRect(
+            option.rect,
+            self.accent_color if active else self.surface_color,
+        )
+        painter.setPen(self.highlight_text_color if active else self.text_color)
+        painter.drawText(
+            option.rect.adjusted(8, 0, -8, 0),
+            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+            index.data(Qt.ItemDataRole.DisplayRole) or "",
+        )
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        hint = super().sizeHint(option, index)
+        hint.setHeight(max(hint.height(), self.combo.fontMetrics().height() + 10))
+        return hint
 
 
 class VideoDisplayWidget(QWidget):
@@ -87,6 +135,7 @@ class VideoDisplayWidget(QWidget):
         self._view_drag_start = None
         self._view_drag_rect = None
         self._view_handle_rects = {}
+        self.source_preview_mode = False
         self.source_region_selection_enabled = False
         self.source_region_selection_index = -1
         self._source_region_drag_start = None
@@ -148,8 +197,12 @@ class VideoDisplayWidget(QWidget):
         self.grabMouse()
 
     def set_frame(self, frame):
-        """Mémorise l'image décodée et programme son affichage."""
-        self.frame_image = frame.toImage() if frame.isValid() else None
+        """Convertit l'image décodée et programme son affichage."""
+        self.set_image(frame.toImage() if frame.isValid() else None)
+
+    def set_image(self, image):
+        """Mémorise une image Qt partagée et programme son affichage."""
+        self.frame_image = image
         self.update()
 
     def clear_frame(self):
@@ -175,7 +228,7 @@ class VideoDisplayWidget(QWidget):
         # source ni les paramètres de composition utilisés à l'export.
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        if self.source_region_selection_enabled:
+        if self.source_preview_mode:
             self._paint_source_regions(painter)
         elif self.frame_image is not None and not self.frame_image.isNull():
             if self.video_views:
@@ -195,11 +248,13 @@ class VideoDisplayWidget(QWidget):
                 painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
                 painter.drawImage(target, self.frame_image)
 
-        if self.composition_interaction_enabled and self.video_views and self.selected_video_view >= 0:
+        if (not self.source_preview_mode and self.composition_interaction_enabled
+                and self.video_views and self.selected_video_view >= 0):
             self._paint_video_view_controls(painter)
-        if self.indicator:
+        if not self.source_preview_mode and self.indicator:
             self._paint_indicator(painter)
-        if self.subtitle_text or self.subtitle_overlays or self._overlay_draw_items_for_current_time():
+        if (not self.source_preview_mode and
+                (self.subtitle_text or self.subtitle_overlays or self._overlay_draw_items_for_current_time())):
             self._paint_layers(painter)
         else:
             self._subtitle_hit_rects = {}
@@ -251,9 +306,14 @@ class VideoDisplayWidget(QWidget):
 
     def set_source_region_selection(self, enabled, index=-1, views=()):
         """Active le traçage d’une zone source et affiche les zones existantes."""
+        self.source_preview_mode = True
         self.source_region_selection_enabled = bool(enabled)
-        self.source_region_selection_index = index if enabled else -1
         self.video_views = tuple(views)
+        self.source_region_selection_index = index if 0 <= index < len(self.video_views) else -1
+        self.composition = None
+        self.dual_region = False
+        self.composition_interaction_enabled = False
+        self.selected_video_view = -1
         self.update()
 
     def _source_image_rect(self):
@@ -272,20 +332,17 @@ class VideoDisplayWidget(QWidget):
         target = self._source_image_rect()
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         painter.drawImage(target, self.frame_image)
-        for index, view in enumerate(self.video_views):
+        if 0 <= self.source_region_selection_index < len(self.video_views):
+            view = self.video_views[self.source_region_selection_index]
             rect = target.adjusted(round(target.width() * view.source_x),
                                    round(target.height() * view.source_y),
                                    -round(target.width() * (1 - view.source_x - view.source_width)),
                                    -round(target.height() * (1 - view.source_y - view.source_height)))
-            color = QColor(255, 205, 40) if index == self.source_region_selection_index else QColor(50, 220, 255)
+            color = QColor(255, 205, 40)
             painter.save()
-            painter.setPen(QPen(color, 3 if index == self.source_region_selection_index else 2))
-            painter.setBrush(QColor(color.red(), color.green(), color.blue(), 38 if index == self.source_region_selection_index else 16))
+            painter.setPen(QPen(color, 3))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(rect.adjusted(1, 1, -1, -1))
-            painter.setPen(QPen(color))
-            label_rect = rect.adjusted(4, 3, -4, -3)
-            painter.drawText(label_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
-                             f"{index + 1}. {view.name}")
             painter.restore()
         if self._source_region_drag_start is not None and self._source_region_drag_current is not None:
             painter.save()
@@ -498,8 +555,6 @@ class VideoDisplayWidget(QWidget):
 
     def set_overlay_images(self, overlays):
         """Charge les fichiers d’image utilisés par les superpositions de l’aperçu."""
-        from PySide6.QtGui import QImage
-        from PySide6.QtGui import QMovie
         for _overlay, movie in self.overlay_movies:
             movie.stop()
             movie.deleteLater()
@@ -509,7 +564,9 @@ class VideoDisplayWidget(QWidget):
         for overlay in overlays:
             if overlay.path.lower().endswith(".gif"):
                 movie = QMovie(overlay.path)
-                movie.setCacheMode(QMovie.CacheMode.CacheAll)
+                # Garder uniquement la trame courante : les GIF longs ou haute
+                # résolution ne doivent pas être entièrement décodés en mémoire.
+                movie.setCacheMode(QMovie.CacheMode.CacheNone)
                 if movie.isValid():
                     movie.frameChanged.connect(self.update)
                     movie.start()
@@ -1032,6 +1089,12 @@ class VideoPlayer(QWidget):
         self.playback_speed_label = QLabel("Playback speed", self)
         self.playback_speed_combo = NoWheelComboBox(self)
         self.playback_speed_combo.setObjectName("playbackSpeedCombo")
+        self.playback_speed_delegate = PlaybackSpeedItemDelegate(self.playback_speed_combo)
+        self.playback_speed_combo.setItemDelegate(self.playback_speed_delegate)
+        speed_view = self.playback_speed_combo.view()
+        speed_view.setMouseTracking(True)
+        speed_view.viewport().setMouseTracking(True)
+        speed_view.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.playback_speed_decimal_separator = "."
         for speed in self.playback_speeds:
             self.playback_speed_combo.addItem(self._format_playback_speed(speed), speed)

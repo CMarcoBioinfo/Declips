@@ -1,4 +1,4 @@
-"""Persistance JSON d'un projet Declic et de ses clips."""
+"""Persistance JSON d'un projet Declips et de ses clips."""
 
 import json
 from dataclasses import dataclass

@@ -1,4 +1,4 @@
-"""Tests de sauvegarde et de réouverture des projets Declic."""
+"""Tests de sauvegarde et de réouverture des projets Declips."""
 
 import json
 import os
@@ -239,15 +239,17 @@ class ProjectWindowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "vod.mp4"
             source.touch()
-            output = Path(directory) / "edit.declic.json"
+            output = Path(directory) / "edit"
+            expected_output = output.with_name("edit.declips.json")
             self.window.video_path = str(source)
             self.window.clips = [Clip(1000, 5000, 1)]
             with (
-                patch("app.ui.main_window.QFileDialog.getSaveFileName", return_value=(str(output), "")),
+                patch("app.ui.main_window.QFileDialog.getSaveFileName", return_value=(str(output), "")) as save_dialog,
                 patch("app.ui.main_window.QMessageBox.information") as information,
             ):
                 self.window.save_project()
-            self.assertEqual(Project.load(output), Project(str(source), tuple(self.window.clips)))
+            self.assertEqual(save_dialog.call_args.args[2], str(source.with_suffix(".declips.json")))
+            self.assertEqual(Project.load(expected_output), Project(str(source), tuple(self.window.clips)))
             information.assert_called_once()
 
     def test_open_project_restores_video_and_clips(self):

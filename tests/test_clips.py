@@ -7,8 +7,9 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QTranslator
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QTranslator, QRect, Qt
+from PySide6.QtGui import QImage, QPainter, QPalette
+from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionViewItem
 
 from app.models.clip import Clip
 from app.ui.clip_preview import ClipPreview
@@ -207,7 +208,7 @@ class ClipWindowTests(unittest.TestCase):
         window.clip_list.add_clip(second)
         with patch("app.ui.main_window.SubtitleDialog") as dialog_class:
             dialog = dialog_class.return_value
-            dialog.exec.return_value = 1
+            dialog.accepted.connect.side_effect = lambda callback: callback()
             dialog.orientation_combo.findData.return_value = -1
             dialog.orientation_combo.currentData.return_value = "portrait"
             dialog.subtitles = (Subtitle(100, 900, "Edited", 48, "center"),)
@@ -230,15 +231,16 @@ class ClipWindowTests(unittest.TestCase):
         clip = Clip(0, 4_000, 1)
         window.clips.append(clip)
         window.clip_list.add_clip(clip)
-
+        window.show()
         with patch("app.ui.main_window.SubtitleDialog") as dialog_class:
-            dialog_class.return_value.exec.return_value = 0
             dialog_class.return_value.orientation_combo.findData.return_value = -1
             window.clip_list.edit_general_button.click()
 
         dialog_class.assert_called_once_with(
             clip.subtitles, window, window.video_path, clip, initial_tab=1
         )
+        dialog_class.return_value.open.assert_called_once_with()
+        window.close()
 
 
     def test_remove_clip_and_renumber_remaining_items(self):
@@ -307,6 +309,207 @@ class ClipWindowTests(unittest.TestCase):
         window.update_texts()
         self.assertFalse(window.welcome_label.isHidden())
 
+    def test_theme_choices_apply_and_persist_custom_colors(self):
+        window = self.make_window()
+        settings = window.settings
+        old_theme = settings.value("ui/theme")
+        custom_keys = ("window", "surface", "text", "muted", "accent", "highlight_text", "border")
+        old_custom = {key: settings.value(f"ui/theme_custom/{key}") for key in custom_keys}
+        custom_colors = {
+            "window": "#101820", "surface": "#24313b", "text": "#f2f5f7",
+            "muted": "#b2bec6", "accent": "#ff8800", "highlight_text": "#111111",
+            "border": "#52616b",
+        }
+        old_custom_themes = settings.value("ui/custom_themes")
+        original_custom_theme = dict(window.custom_theme)
+        original_custom_themes = dict(window.custom_themes)
+        original_custom_theme_name = window.custom_theme_name
+        original_theme = window.theme
+        try:
+            window.set_theme("light")
+            speed_combo = window.video_player.playback_speed_combo
+            speed_delegate = window.video_player.playback_speed_delegate
+
+            def painted_center_color(hovered):
+                option = QStyleOptionViewItem()
+                option.rect = QRect(0, 0, 120, 32)
+                option.state = QStyle.StateFlag.State_Enabled
+                if hovered:
+                    option.state |= QStyle.StateFlag.State_MouseOver
+                image = QImage(120, 32, QImage.Format.Format_ARGB32)
+                image.fill(Qt.GlobalColor.transparent)
+                painter = QPainter(image)
+                speed_delegate.paint(
+                    painter, option, speed_combo.model().index(0, 0)
+                )
+                painter.end()
+                return image.pixelColor(60, 16).name()
+
+            window.set_theme("light")
+            self.assertEqual(painted_center_color(False), "#ffffff")
+            self.assertEqual(painted_center_color(True), "#3267d5")
+
+            window.set_theme("dark")
+            self.assertEqual(settings.value("ui/theme"), "dark")
+            from app.ui.controls import ThemePopupItemDelegate
+            from app.ui.subtitle_dialog import SubtitleDialog
+            subtitle_dialog = SubtitleDialog(parent=window)
+            self.windows.append(subtitle_dialog)
+            themed_combos = (
+                subtitle_dialog.orientation_combo,
+                subtitle_dialog.views_combo,
+                subtitle_dialog.position_preset_combo,
+                window.video_player.timeline.jump_seconds_combo,
+            )
+            for combo in themed_combos:
+                self.assertIsInstance(combo.itemDelegate(), ThemePopupItemDelegate)
+                self.assertEqual(
+                    combo.view().palette().color(QPalette.ColorRole.Base).name(),
+                    "#2b313b",
+                )
+                self.assertEqual(
+                    combo.palette().color(QPalette.ColorRole.Text).name(),
+                    "#edf0f5",
+                )
+            self.assertNotIsInstance(
+                window.video_player.playback_speed_combo.itemDelegate(),
+                ThemePopupItemDelegate,
+            )
+            app_style = self.app.styleSheet()
+            self.assertIn("QComboBox QAbstractItemView", app_style)
+            self.assertIn("QAbstractItemView::item:hover", app_style)
+            self.assertIn("QMenu::item:hover", app_style)
+            self.assertNotIn("QSpinBox", app_style)
+            self.assertNotIn("QDoubleSpinBox", app_style)
+            self.assertIn("background-color: #2b313b", app_style)
+            self.assertIn("color: #edf0f5", app_style)
+            self.assertIn("background-color: #789cff", app_style)
+            self.assertEqual(window.styleSheet(), "")
+            self.assertEqual(painted_center_color(False), "#2b313b")
+            self.assertEqual(painted_center_color(True), "#789cff")
+
+            window.set_theme("custom", custom_colors)
+            self.assertEqual(settings.value("ui/theme"), "custom")
+            self.assertEqual(settings.value("ui/theme_custom/accent"), "#ff8800")
+            self.assertEqual(window.palette().color(window.palette().ColorRole.Highlight).name(), "#ff8800")
+            custom_app_style = self.app.styleSheet()
+            self.assertIn("background-color: #24313b", custom_app_style)
+            self.assertIn("background-color: #ff8800", custom_app_style)
+            self.assertNotIn("background-color: #2b313b", custom_app_style)
+            self.assertNotIn("#789cff", custom_app_style)
+
+            window.set_theme("forest")
+            forest_app_style = self.app.styleSheet()
+            self.assertIn("background-color: #ffffff", forest_app_style)
+            self.assertIn("background-color: #39734b", forest_app_style)
+            self.assertNotIn("#24313b", forest_app_style)
+            self.assertNotIn("#ff8800", forest_app_style)
+            window.set_theme("custom", custom_colors)
+
+            restored = MainWindow(QTranslator(self.app))
+            self.windows.append(restored)
+            self.assertEqual(restored.theme, "custom")
+            self.assertEqual(restored.custom_theme["accent"], "#ff8800")
+            self.assertIn("#101820", self.app.styleSheet())
+        finally:
+            if old_theme is None:
+                settings.remove("ui/theme")
+            else:
+                settings.setValue("ui/theme", old_theme)
+            window.theme = original_theme
+            window.custom_theme = original_custom_theme
+            window.custom_themes = original_custom_themes
+            window.custom_theme_name = original_custom_theme_name
+            if old_custom_themes is None:
+                settings.remove("ui/custom_themes")
+            else:
+                settings.setValue("ui/custom_themes", old_custom_themes)
+            for key, value in old_custom.items():
+                setting_key = f"ui/theme_custom/{key}"
+                settings.remove(setting_key) if value is None else settings.setValue(setting_key, value)
+            window._apply_theme()
+            settings.sync()
+
+    def test_named_custom_themes_are_saved_and_restored(self):
+        window = self.make_window()
+        settings = window.settings
+        old_theme = settings.value("ui/theme")
+        old_custom_themes = settings.value("ui/custom_themes")
+        colors = {
+            "window": "#101820", "surface": "#24313b", "text": "#f2f5f7",
+            "muted": "#b2bec6", "accent": "#ff8800", "highlight_text": "#111111",
+            "border": "#52616b",
+        }
+        original_theme = window.theme
+        original_custom_theme = dict(window.custom_theme)
+        original_custom_themes = dict(window.custom_themes)
+        original_name = window.custom_theme_name
+        try:
+            window.save_custom_theme("My Ocean", colors)
+            self.assertEqual(window.theme, "custom:My Ocean")
+            self.assertEqual(settings.value("ui/theme"), "custom:My Ocean")
+            self.assertIn("My Ocean", window.custom_themes)
+
+            restored = MainWindow(QTranslator(self.app))
+            self.windows.append(restored)
+            self.assertEqual(restored.theme, "custom:My Ocean")
+            self.assertEqual(restored.custom_theme_name, "My Ocean")
+            self.assertEqual(restored.custom_theme, colors)
+            self.assertIn("#101820", self.app.styleSheet())
+        finally:
+            if old_theme is None:
+                settings.remove("ui/theme")
+            else:
+                settings.setValue("ui/theme", old_theme)
+            if old_custom_themes is None:
+                settings.remove("ui/custom_themes")
+            else:
+                settings.setValue("ui/custom_themes", old_custom_themes)
+            window.custom_themes = original_custom_themes
+            window.custom_theme = original_custom_theme
+            window.custom_theme_name = original_name
+            window.theme = original_theme
+            window._apply_theme()
+            settings.sync()
+
+    def test_deleting_saved_custom_themes_persists_and_resets_active_theme(self):
+        window = self.make_window()
+        settings = window.settings
+        old_theme = settings.value("ui/theme")
+        old_custom_themes = settings.value("ui/custom_themes")
+        colors = {
+            "window": "#101820", "surface": "#24313b", "text": "#f2f5f7",
+            "muted": "#b2bec6", "accent": "#ff8800", "highlight_text": "#111111",
+            "border": "#52616b",
+        }
+        original_theme = window.theme
+        original_custom_theme = dict(window.custom_theme)
+        original_custom_themes = dict(window.custom_themes)
+        original_name = window.custom_theme_name
+        try:
+            window.save_custom_theme("To remove", colors)
+            self.assertTrue(window.delete_custom_theme("To remove"))
+            self.assertNotIn("To remove", window.custom_themes)
+            self.assertNotIn("To remove", settings.value("ui/custom_themes"))
+            self.assertEqual(window.theme, "light")
+            self.assertEqual(settings.value("ui/theme"), "light")
+            self.assertFalse(window.delete_custom_theme("To remove"))
+        finally:
+            if old_theme is None:
+                settings.remove("ui/theme")
+            else:
+                settings.setValue("ui/theme", old_theme)
+            if old_custom_themes is None:
+                settings.remove("ui/custom_themes")
+            else:
+                settings.setValue("ui/custom_themes", old_custom_themes)
+            window.custom_themes = original_custom_themes
+            window.custom_theme = original_custom_theme
+            window.custom_theme_name = original_name
+            window.theme = original_theme
+            window._apply_theme()
+            settings.sync()
+
     def test_french_clip_controls_are_translated(self):
         translator = QTranslator(self.app)
         translation_file = Path(__file__).resolve().parents[1] / "app" / "translations" / "app_fr.qm"
@@ -315,7 +518,9 @@ class ClipWindowTests(unittest.TestCase):
         self.windows.append(window)
         try:
             window.switch_language()
-            self.assertEqual(window.clip_list.edit_button.text(), "Modifier le clip")
+            self.assertEqual(
+                window.clip_list.edit_button.text(), "Modifier les limites du clip"
+            )
             self.assertEqual(
                 window.clip_list.edit_general_button.text(), "Modifier les réglages généraux"
             )

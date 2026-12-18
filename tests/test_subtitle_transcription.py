@@ -8,6 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from app.services.subtitle_transcription import _captions_from_words
+
 
 from app.models.clip import Clip
 from app.services.subtitle_transcription import (
@@ -85,9 +87,56 @@ class SubtitleTranscriptionTests(unittest.TestCase):
         self.assertEqual(model_calls, [(('base',), {"device": "cpu", "compute_type": "int8"})])
         self.assertEqual(transcription_calls[0][1]["language"], "fr")
         self.assertTrue(transcription_calls[0][1]["vad_filter"])
+        self.assertTrue(transcription_calls[0][1]["word_timestamps"])
         self.assertEqual(succeeded, [[(200, 1250, "First"), (5100, 5500, "Clamped")]])
         self.assertEqual(failed, [])
         self.assertFalse(Path(command[-1]).exists())
+
+    def test_word_timestamps_group_into_short_pause_and_sentence_aligned_captions(self):
+        words = [
+            types.SimpleNamespace(start=0.1, end=0.45, word="Hello"),
+            types.SimpleNamespace(start=0.45, end=0.8, word=","),
+            types.SimpleNamespace(start=0.82, end=1.2, word=" there"),
+            types.SimpleNamespace(start=1.2, end=1.6, word=" friend."),
+            types.SimpleNamespace(start=2.5, end=2.9, word="This"),
+            types.SimpleNamespace(start=2.9, end=3.2, word=" is"),
+            types.SimpleNamespace(start=3.2, end=3.5, word=" great!")
+        ]
+
+        captions = _captions_from_words(words, 5000)
+
+        self.assertEqual(captions, [
+            (100, 1600, "Hello, there friend."),
+            (2500, 3500, "This is great!"),
+        ])
+
+    def test_word_timestamps_split_long_utterances_near_target_duration(self):
+        words = [
+            types.SimpleNamespace(start=index * 0.4, end=index * 0.4 + 0.35,
+                                  word=(" word" if index else "Word"))
+            for index in range(20)
+        ]
+
+        captions = _captions_from_words(words, 10_000)
+
+        self.assertGreater(len(captions), 1)
+        self.assertTrue(all(end - start <= 4200 for start, end, _text in captions))
+        self.assertEqual(captions[0][0], 0)
+        self.assertEqual(captions[-1][1], 7950)
+        self.assertEqual(" ".join(text for _start, _end, text in captions),
+                         " ".join(["Word"] + ["word"] * 19))
+
+    def test_word_timestamps_clamp_to_clip_and_skip_invalid_words(self):
+        words = [
+            types.SimpleNamespace(start=-0.2, end=0.4, word=" Start"),
+            types.SimpleNamespace(start=0.5, end=0.4, word="invalid"),
+            types.SimpleNamespace(start=1.0, end=3.0, word=" End."),
+        ]
+
+        self.assertEqual(
+            _captions_from_words(words, 2000),
+            [(0, 400, "Start"), (1000, 2000, "End.")],
+        )
 
 
 if __name__ == "__main__":

@@ -1,14 +1,20 @@
+import json
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSettings, QTranslator, Qt
-from PySide6.QtGui import QAction, QKeySequence, QUndoCommand, QUndoStack
+from PySide6.QtCore import QEvent, QSettings, Qt
+from PySide6.QtGui import QAction, QColor, QKeySequence, QPalette, QUndoCommand, QUndoStack
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
+    QColorDialog,
+    QDialog,
+    QDialogButtonBox,
     QAbstractSpinBox,
+    QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -31,6 +37,30 @@ from app.ui.clip_list import ClipList
 from app.ui.clip_preview import ClipPreview
 from app.ui.video_player import VideoPlayer
 from app.utils.runtime_paths import resource_path
+
+
+THEMES = {
+    "light": {
+        "window": "#f3f5f8", "surface": "#ffffff", "text": "#20242b",
+        "muted": "#687386", "accent": "#3267d5", "highlight_text": "#ffffff",
+        "border": "#d3d9e3",
+    },
+    "dark": {
+        "window": "#20242b", "surface": "#2b313b", "text": "#edf0f5",
+        "muted": "#aab3c2", "accent": "#789cff", "highlight_text": "#111827",
+        "border": "#424b59",
+    },
+    "ocean": {
+        "window": "#eaf3f7", "surface": "#ffffff", "text": "#17313e",
+        "muted": "#597482", "accent": "#087e9b", "highlight_text": "#ffffff",
+        "border": "#bfd6df",
+    },
+    "forest": {
+        "window": "#eef3ed", "surface": "#ffffff", "text": "#26352b",
+        "muted": "#627469", "accent": "#39734b", "highlight_text": "#ffffff",
+        "border": "#cbd8cc",
+    },
+}
 
 
 class _ClipStateCommand(QUndoCommand):
@@ -63,6 +93,21 @@ class MainWindow(QWidget):
         self.language = self.settings.value("ui/language", "en", type=str)
         if self.language not in {"en", "fr"}:
             self.language = "en"
+        self.theme = self.settings.value("ui/theme", "light", type=str)
+        self.custom_themes = self._load_custom_themes()
+        if self.theme not in (*THEMES, "custom") and not (
+            self.theme.startswith("custom:") and self.theme[7:] in self.custom_themes
+        ):
+            self.theme = "light"
+        self.custom_theme_name = ""
+        self.custom_theme = self._theme_colors_from_settings()
+        if self.theme.startswith("custom:"):
+            self.custom_theme_name = self.theme.partition(":")[2]
+            if self.custom_theme_name in self.custom_themes:
+                self.custom_theme = dict(self.custom_themes[self.custom_theme_name])
+            else:
+                self.theme = "light"
+                self.custom_theme_name = ""
         self.translation_file = resource_path("app", "translations", "app_fr.qm")
         if self.language == "fr" and self.translator.load(str(self.translation_file)):
             QApplication.instance().installTranslator(self.translator)
@@ -72,6 +117,10 @@ class MainWindow(QWidget):
         self.language_button = QPushButton()
         self.language_button.setFixedWidth(48)
         self.language_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.theme_button = QPushButton("🎨")
+        self.theme_button.setFixedWidth(40)
+        self.theme_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.theme_button.setObjectName("themeButton")
         self.video_path = ""
         self.video_info = None
         self.probe_error = None
@@ -124,6 +173,7 @@ class MainWindow(QWidget):
         identity_row.addWidget(self.undo_button)
         identity_row.addWidget(self.redo_button)
         identity_row.addWidget(self.language_button)
+        identity_row.addWidget(self.theme_button)
         layout.addLayout(identity_row)
 
         project_buttons = QHBoxLayout()
@@ -143,6 +193,7 @@ class MainWindow(QWidget):
         right_panel.addWidget(self.clip_list, 1)
         workspace.addLayout(right_panel, 1)
         layout.addLayout(workspace, 1)
+        self.setObjectName("mainWindow")
         self.setLayout(layout)
 
         self.open_video_button.clicked.connect(self.select_video)
@@ -151,6 +202,8 @@ class MainWindow(QWidget):
         self.save_project_button.clicked.connect(self.save_project)
         self.export_button.clicked.connect(self.export_clips)
         self.language_button.clicked.connect(self.switch_language)
+        self.theme_button.clicked.connect(self.show_theme_menu)
+        self._apply_theme()
         self.clip_list.editRequested.connect(self.edit_clip)
         self.clip_list.saveRequested.connect(self.save_clip_edit)
         self.clip_list.cancelEditRequested.connect(self.cancel_clip_edit)
@@ -200,6 +253,8 @@ class MainWindow(QWidget):
         self.language_button.setText(self.language.upper())
         self.language_button.setToolTip(self.tr("Switch interface language"))
         self.language_button.setAccessibleName(self.tr("Switch interface language"))
+        self.theme_button.setToolTip(self.tr("Change interface theme"))
+        self.theme_button.setAccessibleName(self.tr("Change interface theme"))
         self.open_video_button.setText(self.tr("Open video"))
         self.twitch_download_button.setText(self.tr("Download Twitch VOD"))
         self.open_project_button.setText(self.tr("Open project"))
@@ -233,7 +288,7 @@ class MainWindow(QWidget):
         self.clip_list.set_texts(
             self.tr("Clips"),
             self.tr("Clip"),
-            self.tr("Edit clip"),
+            self.tr("Edit clip boundaries"),
             self.tr("Save changes"),
             self.tr("Cancel editing"),
             self.tr("Preview clip"),
@@ -296,6 +351,239 @@ class MainWindow(QWidget):
         self.settings.setValue("ui/language", self.language)
         self.update_texts()
 
+    def _theme_colors_from_settings(self):
+        """Charge la palette personnalisée héritée des anciennes versions."""
+        return {
+            name: self.settings.value(f"ui/theme_custom/{name}", value, type=str)
+            for name, value in THEMES["light"].items()
+        }
+
+    @staticmethod
+    def _valid_theme_colors(colors):
+        return (
+            isinstance(colors, dict)
+            and set(colors) == set(THEMES["light"])
+            and all(isinstance(value, str) and QColor(value).isValid() for value in colors.values())
+        )
+
+    def _load_custom_themes(self):
+        """Charge les thèmes nommés sauvegardés dans les préférences Qt."""
+        try:
+            stored = json.loads(self.settings.value("ui/custom_themes", "{}", type=str))
+        except (TypeError, ValueError):
+            return {}
+        if not isinstance(stored, dict):
+            return {}
+        return {
+            name: colors for name, colors in stored.items()
+            if isinstance(name, str) and name.strip() and self._valid_theme_colors(colors)
+        }
+
+    def save_custom_theme(self, name, colors):
+        """Enregistre, applique et mémorise un thème personnalisé nommé."""
+        name = name.strip()
+        if not name:
+            raise ValueError("A custom theme must have a name")
+        candidate = dict(colors)
+        if not self._valid_theme_colors(candidate):
+            raise ValueError("A custom theme must define every color with a valid QColor value")
+        self.custom_themes[name] = candidate
+        self.settings.setValue("ui/custom_themes", json.dumps(self.custom_themes, ensure_ascii=False))
+        self.custom_theme_name = name
+        self.custom_theme = candidate
+        self.set_theme(f"custom:{name}")
+
+    def show_theme_menu(self):
+        """Affiche les thèmes intégrés, enregistrés et l'option de création."""
+        menu = QMenu(self)
+        choices = (
+            ("light", self.tr("Light")),
+            ("dark", self.tr("Dark")),
+            ("ocean", self.tr("Ocean")),
+            ("forest", self.tr("Forest")),
+        )
+        for theme_id, label in choices:
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(self.theme == theme_id)
+            action.triggered.connect(lambda checked=False, selected=theme_id: self.set_theme(selected))
+        if self.custom_themes:
+            menu.addSeparator()
+            for name in sorted(self.custom_themes, key=str.casefold):
+                theme_id = f"custom:{name}"
+                action = menu.addAction(name)
+                action.setCheckable(True)
+                action.setChecked(self.theme == theme_id)
+                action.triggered.connect(
+                    lambda checked=False, selected=theme_id: self.set_theme(selected)
+                )
+            delete_menu = menu.addMenu(self.tr("Delete a custom theme…"))
+            for name in sorted(self.custom_themes, key=str.casefold):
+                delete_action = delete_menu.addAction(name)
+                delete_action.triggered.connect(
+                    lambda checked=False, selected=name: self._confirm_delete_custom_theme(selected)
+                )
+        menu.addSeparator()
+        custom_action = menu.addAction(self.tr("Create a custom theme…"))
+        custom_action.triggered.connect(self.customize_theme)
+        menu.exec(self.theme_button.mapToGlobal(self.theme_button.rect().bottomLeft()))
+
+    def _confirm_delete_custom_theme(self, name):
+        """Demande confirmation avant de supprimer un thème utilisateur."""
+        answer = QMessageBox.question(
+            self,
+            self.tr("Delete custom theme"),
+            self.tr("Delete the theme ‘%s’?") % name,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.delete_custom_theme(name)
+
+    def delete_custom_theme(self, name):
+        """Supprime un thème enregistré et repasse au thème clair s'il était actif."""
+        if name not in self.custom_themes:
+            return False
+        was_active = self.theme == f"custom:{name}"
+        del self.custom_themes[name]
+        self.settings.setValue("ui/custom_themes", json.dumps(self.custom_themes, ensure_ascii=False))
+        if was_active:
+            self.custom_theme_name = ""
+            self.set_theme("light")
+        return True
+
+    def set_theme(self, theme_id, colors=None):
+        """Applique et mémorise un thème intégré ou une palette personnalisée."""
+        if theme_id in THEMES:
+            self.custom_theme_name = ""
+        elif theme_id == "custom":
+            if colors is None:
+                if not self.custom_theme_name:
+                    raise ValueError("No saved custom theme is selected")
+            else:
+                candidate = dict(colors)
+                if not self._valid_theme_colors(candidate):
+                    raise ValueError("A custom theme must define every color with a valid QColor value")
+                self.custom_theme = candidate
+                for name, value in candidate.items():
+                    self.settings.setValue(f"ui/theme_custom/{name}", value)
+        elif theme_id.startswith("custom:") and theme_id[7:] in self.custom_themes:
+            self.custom_theme_name = theme_id[7:]
+            self.custom_theme = dict(self.custom_themes[self.custom_theme_name])
+        else:
+            raise ValueError(f"Unknown theme: {theme_id}")
+        self.theme = theme_id
+        self.settings.setValue("ui/theme", theme_id)
+        self._apply_theme()
+
+    def customize_theme(self):
+        """Ouvre un éditeur de couleurs puis enregistre le thème sous un nom."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.tr("Customize theme"))
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(self.tr("Theme name"), dialog))
+        name_input = QLineEdit(self.custom_theme_name, dialog)
+        name_input.setPlaceholderText(self.tr("e.g. My theme"))
+        layout.addWidget(name_input)
+        form = QFormLayout()
+        color_buttons = {}
+        color_labels = (
+            ("window", self.tr("Window background")),
+            ("surface", self.tr("Panels and controls")),
+            ("text", self.tr("Text")),
+            ("muted", self.tr("Secondary text")),
+            ("accent", self.tr("Accent color")),
+            ("border", self.tr("Borders")),
+        )
+        for key, label in color_labels:
+            button = QPushButton(self.custom_theme[key], dialog)
+            button.setProperty("themeColorKey", key)
+            button.setStyleSheet(
+                f"background-color: {self.custom_theme[key]}; color: "
+                f"{'black' if QColor(self.custom_theme[key]).lightness() > 127 else 'white'};"
+            )
+            button.clicked.connect(
+                lambda checked=False, color_key=key, color_button=button:
+                self._choose_theme_color(color_key, color_button)
+            )
+            color_buttons[key] = button
+            form.addRow(label, button)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, dialog
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        name = name_input.text().strip()
+        if not name:
+            QMessageBox.warning(self, self.tr("Theme name required"), self.tr("Enter a name to save this theme."))
+            return
+        colors = dict(self.custom_theme)
+        for key, button in color_buttons.items():
+            colors[key] = button.text()
+        accent = QColor(colors["accent"])
+        colors["highlight_text"] = "#111827" if accent.lightness() > 150 else "#ffffff"
+        self.save_custom_theme(name, colors)
+
+    def _choose_theme_color(self, key, button):
+        color = QColorDialog.getColor(QColor(self.custom_theme[key]), self, self.tr("Choose color"))
+        if color.isValid():
+            button.setText(color.name())
+            button.setStyleSheet(
+                f"background-color: {color.name()}; color: "
+                f"{'black' if color.lightness() > 127 else 'white'};"
+            )
+
+    def _apply_theme(self):
+        """Applique la palette Qt et les styles des contrôles à l'application."""
+        colors = self.custom_theme if self.theme == "custom" or self.theme.startswith("custom:") else THEMES[self.theme]
+        palette = QPalette()
+        palette.setColor(QPalette.ColorRole.Window, QColor(colors["window"]))
+        palette.setColor(QPalette.ColorRole.Base, QColor(colors["surface"]))
+        palette.setColor(QPalette.ColorRole.AlternateBase, QColor(colors["window"]))
+        palette.setColor(QPalette.ColorRole.Button, QColor(colors["surface"]))
+        palette.setColor(QPalette.ColorRole.Text, QColor(colors["text"]))
+        palette.setColor(QPalette.ColorRole.WindowText, QColor(colors["text"]))
+        palette.setColor(QPalette.ColorRole.ButtonText, QColor(colors["text"]))
+        palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(colors["muted"]))
+        palette.setColor(QPalette.ColorRole.Highlight, QColor(colors["accent"]))
+        palette.setColor(QPalette.ColorRole.HighlightedText, QColor(colors["highlight_text"]))
+        palette.setColor(QPalette.ColorRole.Mid, QColor(colors["border"]))
+        app = QApplication.instance()
+        app.setPalette(palette)
+        app.setStyleSheet(
+            "QWidget#mainWindow { background-color: %(window)s; color: %(text)s; }"
+            "QLineEdit, QPlainTextEdit, QComboBox, "
+            "QListWidget, QTableWidget, QTreeWidget { background-color: %(surface)s; "
+            "border: 1px solid %(border)s; border-radius: 4px; padding: 3px; }"
+            "QComboBox QAbstractItemView, QAbstractItemView { "
+            "background-color: %(surface)s; color: %(text)s; "
+            "selection-background-color: %(accent)s; selection-color: %(highlight_text)s; "
+            "border: 1px solid %(border)s; outline: 0; }"
+            "QAbstractItemView::item:hover, QAbstractItemView::item:selected, "
+            "QMenu::item:hover, QMenu::item:selected { "
+            "background-color: %(accent)s; color: %(highlight_text)s; }"
+            "QMenu { background-color: %(surface)s; color: %(text)s; "
+            "border: 1px solid %(border)s; padding: 3px; }"
+            "QMenu::item { background-color: transparent; color: %(text)s; padding: 5px 24px; }"
+            "QMenu::item:disabled, QAbstractItemView::item:disabled { color: %(muted)s; }"
+            "QMenu::separator { height: 1px; background: %(border)s; margin: 4px 8px; }"
+            "QPushButton, QToolButton { background-color: %(surface)s; border: 1px solid %(border)s; "
+            "border-radius: 4px; padding: 5px 8px; }"
+            "QPushButton:hover, QToolButton:hover { border-color: %(accent)s; }"
+            "QPushButton:pressed, QToolButton:pressed { background-color: %(accent)s; "
+            "color: %(highlight_text)s; }"
+            "QPushButton:disabled, QToolButton:disabled { color: %(muted)s; }"
+            "QHeaderView::section, QGroupBox { background-color: %(window)s; border-color: %(border)s; }"
+            % colors
+        )
+        self.setStyleSheet("")
+        self.video_player.playback_speed_delegate.set_theme_colors(colors)
+
     def select_video(self):
         """Ouvre le sélecteur de fichiers et lance l'analyse de la vidéo choisie."""
         file_path, _ = QFileDialog.getOpenFileName(
@@ -333,17 +621,17 @@ class MainWindow(QWidget):
         if not self.video_path:
             QMessageBox.information(self, self.tr("No video selected"), self.tr("Open a video before saving a project."))
             return
-        default_path = str(Path(self.video_path).with_suffix(".declic.json"))
+        default_path = str(Path(self.video_path).with_suffix(".declips.json"))
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             self.tr("Save project"),
             default_path,
-            self.tr("Declips projects (*.declic.json *.json);;All files (*)"),
+            self.tr("Declips projects (*.declips.json *.declic.json *.json);;All files (*)"),
         )
         if not file_path:
             return
         if not file_path.lower().endswith(".json"):
-            file_path += ".declic.json"
+            file_path += ".declips.json"
         try:
             Project(self.video_path, tuple(self.clips)).save(file_path)
         except (OSError, ValueError) as error:
@@ -357,7 +645,7 @@ class MainWindow(QWidget):
             self,
             self.tr("Open project"),
             "",
-            self.tr("Declips projects (*.declic.json *.json);;All files (*)"),
+            self.tr("Declips projects (*.declips.json *.declic.json *.json);;All files (*)"),
         )
         if not file_path:
             return
@@ -442,17 +730,21 @@ class MainWindow(QWidget):
         ))
         if orientation_index >= 0:
             dialog.orientation_combo.setCurrentIndex(orientation_index)
-        if dialog.exec():
-            self.settings.setValue("subtitles/export_orientation", dialog.orientation_combo.currentData())
-            dialog_clip = getattr(dialog, "clip", None)
-            updated = (dialog_clip if isinstance(dialog_clip, Clip) else
-                       Clip(clip.start_ms, clip.end_ms, clip.number, dialog.subtitles,
-                            clip.subtitle_font_size, clip.subtitle_position,
-                            clip.portrait_composition, clip.landscape_composition,
-                            clip.subtitle_x, clip.subtitle_y, clip.subtitle_font_family,
-                            clip.overlays, clip.dual_region, clip.camera_region, clip.gameplay_region, clip.video_views,
-                            clip.layer_order))
-            self._replace_clip(clip, updated, self.tr("Edit subtitles and settings"))
+        dialog.accepted.connect(lambda: self._save_subtitle_edit(clip, dialog))
+        dialog.open()
+
+    def _save_subtitle_edit(self, clip, dialog):
+        """Applique les changements du dialogue de sous-titres accepté."""
+        self.settings.setValue("subtitles/export_orientation", dialog.orientation_combo.currentData())
+        dialog_clip = getattr(dialog, "clip", None)
+        updated = (dialog_clip if isinstance(dialog_clip, Clip) else
+                   Clip(clip.start_ms, clip.end_ms, clip.number, dialog.subtitles,
+                        clip.subtitle_font_size, clip.subtitle_position,
+                        clip.portrait_composition, clip.landscape_composition,
+                        clip.subtitle_x, clip.subtitle_y, clip.subtitle_font_family,
+                        clip.overlays, clip.dual_region, clip.camera_region, clip.gameplay_region, clip.video_views,
+                        clip.layer_order))
+        self._replace_clip(clip, updated, self.tr("Edit subtitles and settings"))
 
     def edit_general(self, clip=None):
         """Ouvre directement l'onglet Général de l'éditeur du clip choisi."""
